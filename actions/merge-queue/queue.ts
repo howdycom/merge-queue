@@ -594,7 +594,7 @@ async function evict(prNumber: PrNumber, reason: string, depth = 0, autoMergeOff
   // evicted PR as soon as its checks pass, outside the queue and past any
   // block label added later. Best-effort: an evicted PR loses READY_LABEL,
   // so nothing retries a failed disable; the warning is the evidence.
-  // evictFailedChecks passes autoMergeOff because it already confirmed it.
+  // evictDisarmed passes autoMergeOff because it already confirmed it.
   if (!autoMergeOff) disableAutoMerge(prNumber)
   removeLabel(prNumber, READY_LABEL)
   removeLabel(prNumber, PROCESSING_LABEL)
@@ -621,18 +621,22 @@ async function evict(prNumber: PrNumber, reason: string, depth = 0, autoMergeOff
 }
 
 /**
- * Evict an in-flight PR for failed required checks, once auto-merge is
- * confirmed off. The other evictions are for states GitHub will not merge. A
- * failed check can turn green on the same head with a re-run, and an evicted
- * PR with auto-merge still on would then merge outside the queue. Until the
- * disable works the claim stays, so the next pass retries.
+ * Evict an in-flight PR that GitHub could still merge without a new push,
+ * once auto-merge is confirmed off. Failed or cancelled checks can turn green
+ * on the same head with a re-run, and a green PR can stop being blocked. An
+ * evicted PR with auto-merge still on would then merge outside the queue.
+ * Until the disable works the claim stays, so the next pass retries. Returns
+ * whether it evicted. Conflicts, requested
+ * changes and a branch that cannot be updated use evict() directly: GitHub
+ * does not merge those on the same head.
  */
-async function evictFailedChecks(prNumber: PrNumber, reason: string): Promise<void> {
+async function evictDisarmed(prNumber: PrNumber, reason: string): Promise<boolean> {
   if (!autoMergeIsOff(prNumber)) {
-    log(`Required check(s) failed on PR #${prNumber}, but its auto-merge could not be turned off. Keeping the claim so the next pass retries.`)
-    return
+    log(`Not evicting PR #${prNumber} yet: its auto-merge could not be turned off. Keeping the claim so the next pass retries. Reason to evict: ${reason}`)
+    return false
   }
   await evict(prNumber, reason, 0, true)
+  return true
 }
 
 /**
@@ -741,10 +745,11 @@ async function rerunCancelledChecks(prNumber: PrNumber, cancelled: GhCheck[]): P
   const attempts = priorAttempts + 1
 
   if (attempts > MAX_CHECK_RERUN_ATTEMPTS) {
-    await evict(
+    const evicted = await evictDisarmed(
       prNumber,
       `Required check(s) keep ending cancelled -- not failed -- despite ${MAX_CHECK_RERUN_ATTEMPTS} re-run attempt(s): ${names}. A cancelled check usually means the job hit its \`timeout-minutes\` budget (GitHub reports timeouts as cancelled) or a concurrency group cancelled it. Check the job's timeout and the workflow's concurrency settings, then re-add \`${READY_LABEL}\`.`,
     )
+    if (!evicted) return
     // Deleted after evict() so a failed eviction preserves the spent budget
     // (dequeue also resets these on every fresh claim).
     deleteVar('MERGE_QUEUE_RERUN_PR')
@@ -1428,7 +1433,7 @@ async function checkCompletion(): Promise<void> {
   }
 
   const names = failing.map((c) => c.name).join(', ')
-  await evictFailedChecks(pr, requiredFailMessage(names))
+  await evictDisarmed(pr, requiredFailMessage(names))
 }
 
 async function cleanup(): Promise<void> {
@@ -1523,7 +1528,7 @@ async function watchdog(): Promise<void> {
   if (EVICT_ON_REQUIRED_FAIL && settled) {
     const failing = requiredFailingNames(stillPr)
     if (failing && failing.length > 0 && headIsTracked(stillPr)) {
-      await evictFailedChecks(stillPr, requiredFailMessage(failing.join(', ')))
+      await evictDisarmed(stillPr, requiredFailMessage(failing.join(', ')))
       return
     }
   }
@@ -1567,7 +1572,7 @@ async function watchdog(): Promise<void> {
     const { failing, cancelled, pending } = readRequiredChecks(stillPr)
     if (failing.length > 0) {
       const names = failing.map((c) => c.name).join(', ')
-      await evictFailedChecks(
+      await evictDisarmed(
         stillPr,
         `Stuck in the merge queue for over ${STALE_AFTER_MINUTES} minutes with failing required check(s): ${names}.`,
       )
@@ -1613,7 +1618,7 @@ async function watchdog(): Promise<void> {
     log(`Could not read required checks for stale PR #${stillPr}: ${errorText(err).split('\n')[0]}`)
   }
 
-  await evict(
+  await evictDisarmed(
     stillPr,
     `Stuck in the merge queue for over ${STALE_AFTER_MINUTES} minutes with no resolution (checks not failing, auto-merge did not complete, mergeStateStatus=${snap.mergeStateStatus}, reviewDecision=${snap.reviewDecision || 'none'}). Confirm branch protection / review requirements / deploy-lock, then re-add \`${READY_LABEL}\`.`,
   )

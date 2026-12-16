@@ -1013,15 +1013,19 @@ test('watchdog keeps a required-fail claim when it cannot confirm the head', () 
   check(result, /Could not read the head of PR #7: later view failed[\s\S]*under the 90m threshold/)
 })
 
-for (const [path, command, claim] of [
-  ['an early watchdog eviction', 'watchdog', recentClaim(7)],
-  ['a stale watchdog eviction', 'watchdog', claimed(7)],
-  ['check-completion', 'check-completion', claimed(7)],
+const CANCELLED = [{ name: 'unit', bucket: 'cancel', link: 'https://github.com/howdycom/example/actions/runs/9' }]
+const SPENT_RERUNS = { MERGE_QUEUE_RERUN_PR: '7', MERGE_QUEUE_RERUN_COUNT: '2' }
+
+for (const [path, command, checks, claim] of [
+  ['an early watchdog eviction', 'watchdog', FAILED, recentClaim(7)],
+  ['a stale watchdog eviction', 'watchdog', FAILED, claimed(7)],
+  ['a check-completion eviction', 'check-completion', FAILED, claimed(7)],
+  ['an eviction past the re-run cap', 'check-completion', CANCELLED, claimed(7, SPENT_RERUNS)],
+  ['an eviction with nothing failing', 'watchdog', [], claimed(7)],
 ] as const) {
   test(`${path} keeps the claim until auto-merge is off`, () => {
-    const red = { ...world([pr(7, { checks: FAILED })]), ...claim }
-    const refused = run(command, { ...red, mergeError: 'gh exploded' }, FLAG_ON)
-    check(refused, /Required check\(s\) failed on PR #7, but its auto-merge could not be turned off/)
+    const refused = run(command, { ...world([pr(7, { checks: [...checks] })]), ...claim, mergeError: 'gh exploded' }, FLAG_ON)
+    check(refused, /Not evicting PR #7 yet: its auto-merge could not be turned off/)
     assert.doesNotMatch(refused.stdout, /Evicting/)
     assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_PR, '7')
     assert.deepEqual(refused.scenario.prs[0].labels, [{ name: 'ready to merge' }])
