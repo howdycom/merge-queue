@@ -84,6 +84,8 @@ jobs:
       statuses: read
 ```
 
+The workflow runs the action from its own commit, so the ref you call it at covers both. This reads `job.workflow_sha`, which GitHub Enterprise Server does not have.
+
 ### How the merge queue works
 
 A PR gets the `ready to merge` label once it's approved and green. From there it's automatic — no one manually decides "who merges next":

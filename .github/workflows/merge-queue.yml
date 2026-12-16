@@ -61,6 +61,14 @@ on:
           getting legitimately rebased is not false-evicted mid-CI.
         type: number
         default: 90
+      evict_on_required_fail:
+        description: >
+          When true, dequeue skips a PR whose required checks have already
+          failed, and the watchdog evicts an in-flight one on the next tick
+          instead of after stale_after_minutes. Pending checks still use
+          stale_after_minutes.
+        type: boolean
+        default: false
       dry_run:
         description: 'Log intended mutations instead of making them. For shadow-mode rollout.'
         type: boolean
@@ -87,6 +95,11 @@ concurrency:
   group: merge-queue-${{ github.repository }}
   cancel-in-progress: false
 
+# Each job runs the action from the commit this workflow was called at, so the
+# caller's one pin covers both and the two cannot drift apart. A pinned SHA
+# here had to name a commit already on main, which took a second PR for every
+# change to the action. An empty SHA names a ref that does not exist, so the
+# checkout fails instead of falling back to the default branch.
 jobs:
   dequeue:
     if: >
@@ -101,8 +114,15 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Check out the action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha || 'job.workflow_sha-is-empty' }}
+          path: .merge-queue
+          persist-credentials: false
       - name: Dequeue next PR
-        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
+        uses: ./.merge-queue/actions/merge-queue
         with:
           command: dequeue
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -117,6 +137,7 @@ jobs:
           tier2_title_regex: ${{ inputs.tier2_title_regex }}
           deprioritized_title_regex: ${{ inputs.deprioritized_title_regex }}
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
+          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
 
   check-completion:
@@ -134,8 +155,15 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Check out the action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha || 'job.workflow_sha-is-empty' }}
+          path: .merge-queue
+          persist-credentials: false
       - name: Check in-flight PR's required checks
-        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
+        uses: ./.merge-queue/actions/merge-queue
         with:
           command: check-completion
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -150,6 +178,7 @@ jobs:
           tier2_title_regex: ${{ inputs.tier2_title_regex }}
           deprioritized_title_regex: ${{ inputs.deprioritized_title_regex }}
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
+          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
 
   cleanup:
@@ -170,8 +199,15 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Check out the action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha || 'job.workflow_sha-is-empty' }}
+          path: .merge-queue
+          persist-credentials: false
       - name: Handle in-flight PR closed / unlabeled / synchronize
-        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
+        uses: ./.merge-queue/actions/merge-queue
         with:
           command: cleanup
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -188,6 +224,7 @@ jobs:
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
           event_pr_number: ${{ github.event.pull_request.number }}
           event_action: ${{ github.event.action }}
+          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
 
   watchdog:
@@ -201,8 +238,15 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Check out the action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha || 'job.workflow_sha-is-empty' }}
+          path: .merge-queue
+          persist-credentials: false
       - name: Maintain in-flight PR / soft-requeue / evict / idle dequeue
-        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
+        uses: ./.merge-queue/actions/merge-queue
         with:
           command: watchdog
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -218,4 +262,5 @@ jobs:
           deprioritized_title_regex: ${{ inputs.deprioritized_title_regex }}
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
           stale_after_minutes: ${{ inputs.stale_after_minutes }}
+          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
