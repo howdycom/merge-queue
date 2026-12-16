@@ -43,6 +43,11 @@
 //                                 Dropped on evict / close / unlabeled so a
 //                                 human re-queue starts at 0; pruned on
 //                                 dequeue for PRs no longer in the ready list.
+//   MERGE_QUEUE_DISARM_PENDING  - comma-separated PRs that must not merge out
+//                                 of turn but whose auto-merge GitHub has not
+//                                 confirmed off. Kept apart from the claim,
+//                                 which several paths release. dequeue retries
+//                                 them and claims nothing until it is empty.
 import { execFileSync } from 'node:child_process'
 import { errorText } from './errors.ts'
 import { paginate } from './pagination.ts'
@@ -523,6 +528,45 @@ function disableAutoMerge(prNumber: PrNumber): boolean {
   }
 }
 
+interface AutoMergeState {
+  state: string
+  autoMergeRequest: { enabledBy?: unknown } | null
+}
+
+function readAutoMerge(prNumber: PrNumber): AutoMergeState {
+  return ghJson<AutoMergeState>(['pr', 'view', String(prNumber), '--json', 'state,autoMergeRequest'])
+}
+
+function pendingDisarms(): string[] {
+  return getVar('MERGE_QUEUE_DISARM_PENDING').split(',').filter(Boolean)
+}
+
+function setPendingDisarm(prNumber: PrNumber, isPending: boolean): void {
+  const pending = pendingDisarms()
+  if (pending.includes(String(prNumber)) === isPending) return
+  const next = isPending ? [...pending, String(prNumber)] : pending.filter((item) => item !== String(prNumber))
+  if (next.length > 0) setVar('MERGE_QUEUE_DISARM_PENDING', next.join(','))
+  else deleteVar('MERGE_QUEUE_DISARM_PENDING')
+}
+
+// For a PR that must not merge out of turn. gh also errors when auto-merge
+// was already off or the PR is no longer open, so a failed disable is settled
+// by reading the PR. Anything short of a confirmed "off" returns false and is
+// remembered, so dequeue retries it before it claims another PR.
+function disableAndConfirmAutoMergeOff(prNumber: PrNumber): boolean {
+  let isOff = disableAutoMerge(prNumber)
+  if (!isOff) {
+    try {
+      const { state, autoMergeRequest } = readAutoMerge(prNumber)
+      isOff = state !== 'OPEN' || autoMergeRequest === null
+    } catch (err) {
+      log(`Could not read auto-merge on PR #${prNumber}: ${errorText(err).split('\n')[0]}.`)
+    }
+  }
+  setPendingDisarm(prNumber, !isOff)
+  return isOff
+}
+
 // Release an in-flight claim on a PR that gained a block label. Keeps
 // READY_LABEL: like draft, a block label is a deliberate, reversible hold,
 // so removing it puts the PR straight back in line. Auto-merge has to go:
@@ -538,7 +582,7 @@ function disableAutoMerge(prNumber: PrNumber): boolean {
 // disable, and skipping the call keeps a gh error on a no-op from holding
 // the queue.
 async function releaseBlocked(prNumber: PrNumber, blockLabel: string, autoMergeArmed: boolean, depth = 0): Promise<void> {
-  if (autoMergeArmed && !disableAutoMerge(prNumber)) {
+  if (autoMergeArmed && !disableAndConfirmAutoMergeOff(prNumber)) {
     log(
       `In-flight PR #${prNumber} is labeled \`${blockLabel}\` but its auto-merge could not be disabled. Keeping the claim so the next pass retries.`,
     )
@@ -574,13 +618,14 @@ async function resolveMergeable(prNumber: PrNumber, initialMergeable: string): P
   return mergeable
 }
 
-async function evict(prNumber: PrNumber, reason: string, depth = 0): Promise<void> {
+async function evict(prNumber: PrNumber, reason: string, depth = 0, autoMergeOff = false): Promise<void> {
   log(`Evicting PR #${prNumber}: ${reason}`)
   // The queue armed auto-merge at claim time. Left on, GitHub merges the
   // evicted PR as soon as its checks pass, outside the queue and past any
   // block label added later. Best-effort: an evicted PR loses READY_LABEL,
   // so nothing retries a failed disable; the warning is the evidence.
-  disableAutoMerge(prNumber)
+  // evictDisarmed passes autoMergeOff because it already confirmed it.
+  if (!autoMergeOff) disableAutoMerge(prNumber)
   removeLabel(prNumber, READY_LABEL)
   removeLabel(prNumber, PROCESSING_LABEL)
   clearYieldCount(prNumber)
@@ -603,6 +648,22 @@ async function evict(prNumber: PrNumber, reason: string, depth = 0): Promise<voi
     // a second eviction advanced the queue for real.
     await dequeue(depth + 1, String(prNumber))
   }
+}
+
+/**
+ * Evict an in-flight PR once auto-merge is confirmed off. A re-run can turn a
+ * failed check green on the same head, and an evicted PR with auto-merge
+ * still on would then merge outside the queue. Until the disable works the
+ * claim and the ready label stay, and the next pass retries. Returns whether
+ * it evicted.
+ */
+async function evictDisarmed(prNumber: PrNumber, reason: string): Promise<boolean> {
+  if (!disableAndConfirmAutoMergeOff(prNumber)) {
+    log(`Not evicting PR #${prNumber} yet: its auto-merge could not be turned off. Keeping the claim so the next pass retries. Reason to evict: ${reason}`)
+    return false
+  }
+  await evict(prNumber, reason, 0, true)
+  return true
 }
 
 /**
@@ -711,10 +772,11 @@ async function rerunCancelledChecks(prNumber: PrNumber, cancelled: GhCheck[]): P
   const attempts = priorAttempts + 1
 
   if (attempts > MAX_CHECK_RERUN_ATTEMPTS) {
-    await evict(
+    const evicted = await evictDisarmed(
       prNumber,
       `Required check(s) keep ending cancelled -- not failed -- despite ${MAX_CHECK_RERUN_ATTEMPTS} re-run attempt(s): ${names}. A cancelled check usually means the job hit its \`timeout-minutes\` budget (GitHub reports timeouts as cancelled) or a concurrency group cancelled it. Check the job's timeout and the workflow's concurrency settings, then re-add \`${READY_LABEL}\`.`,
     )
+    if (!evicted) return
     // Deleted after evict() so a failed eviction preserves the spent budget
     // (dequeue also resets these on every fresh claim).
     deleteVar('MERGE_QUEUE_RERUN_PR')
@@ -1109,6 +1171,13 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
     return
   }
 
+  // Every path that lets go of a PR ends here before another one is claimed.
+  const stillArmed = pendingDisarms().filter((pr) => !disableAndConfirmAutoMergeOff(pr))
+  if (stillArmed.length > 0) {
+    log(`Auto-merge could not be turned off on ${stillArmed.map((pr) => `#${pr}`).join(', ')}. Not claiming another PR; the next pass retries.`)
+    return
+  }
+
   const prs = ghJson<GhPrListItem[]>([
     'pr',
     'list',
@@ -1224,8 +1293,12 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         )
         // Still armed from an earlier claim or by hand, GitHub would merge it
         // out of turn the moment its checks recover. The next claim re-arms
-        // it, and a failed disable is retried by the next dequeue.
-        if (next.autoMergeRequest) disableAutoMerge(next.number)
+        // it. Nothing looks at a skipped PR again while another one is in
+        // flight, so do not claim one until this is confirmed off.
+        if (next.autoMergeRequest && !disableAndConfirmAutoMergeOff(next.number)) {
+          log(`Auto-merge on PR #${next.number} could not be turned off. Not claiming another PR; the next pass retries.`)
+          return
+        }
         continue
       }
     }
@@ -1383,8 +1456,7 @@ async function checkCompletion(): Promise<void> {
     // per-PR auto-merge, but cheap to guard against regardless. Re-verify
     // and retry here, on every check-completion run, rather than trusting
     // the single claim-time attempt.
-    const autoMergeState = ghJson<{ autoMergeRequest: { enabledBy?: string } | null }>(['pr', 'view', pr, '--json', 'autoMergeRequest']).autoMergeRequest
-    if (!autoMergeState) {
+    if (!readAutoMerge(pr).autoMergeRequest) {
       log(`PR #${pr} has no active auto-merge request. Retrying enableAutoMerge (checks are otherwise green).`)
       enableAutoMerge(pr)
     } else {
@@ -1394,7 +1466,7 @@ async function checkCompletion(): Promise<void> {
   }
 
   const names = failing.map((c) => c.name).join(', ')
-  await evict(pr, requiredFailMessage(names))
+  await evictDisarmed(pr, requiredFailMessage(names))
 }
 
 async function cleanup(): Promise<void> {
@@ -1489,7 +1561,7 @@ async function watchdog(): Promise<void> {
   if (EVICT_ON_REQUIRED_FAIL && settled) {
     const failing = requiredFailingNames(stillPr)
     if (failing && failing.length > 0 && headIsTracked(stillPr)) {
-      await evict(stillPr, requiredFailMessage(failing.join(', ')))
+      await evictDisarmed(stillPr, requiredFailMessage(failing.join(', ')))
       return
     }
   }
@@ -1533,7 +1605,7 @@ async function watchdog(): Promise<void> {
     const { failing, cancelled, pending } = readRequiredChecks(stillPr)
     if (failing.length > 0) {
       const names = failing.map((c) => c.name).join(', ')
-      await evict(
+      await evictDisarmed(
         stillPr,
         `Stuck in the merge queue for over ${STALE_AFTER_MINUTES} minutes with failing required check(s): ${names}.`,
       )
@@ -1579,7 +1651,7 @@ async function watchdog(): Promise<void> {
     log(`Could not read required checks for stale PR #${stillPr}: ${errorText(err).split('\n')[0]}`)
   }
 
-  await evict(
+  await evictDisarmed(
     stillPr,
     `Stuck in the merge queue for over ${STALE_AFTER_MINUTES} minutes with no resolution (checks not failing, auto-merge did not complete, mergeStateStatus=${snap.mergeStateStatus}, reviewDecision=${snap.reviewDecision || 'none'}). Confirm branch protection / review requirements / deploy-lock, then re-add \`${READY_LABEL}\`.`,
   )
