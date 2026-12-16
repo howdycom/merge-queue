@@ -98,8 +98,8 @@ inputs:
     default: '90'
   evict_on_required_fail:
     description: >
-      Opt-in. When true, dequeue skips a PR whose required checks are already
-      fail, and watchdog evicts that in-flight PR on the current tick instead
+      Opt-in. When true, dequeue skips a PR whose required checks have already
+      failed, and watchdog evicts that in-flight PR on the current tick instead
       of waiting for stale_after_minutes. Default false so other callers keep
       the 90-minute wait. Pending required checks are unchanged.
     required: false

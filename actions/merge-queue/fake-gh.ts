@@ -28,8 +28,13 @@ export interface FakePr {
   // Appends one `commented` event with a body this many bytes long, so a
   // single timeline page can outgrow execFileSync's 1 MiB default buffer.
   timelinePadBytes?: number
-  checks?: Array<{ name: string; bucket: string; link?: string }>
+  // `required: false` is an optional check: `--required` leaves it out.
+  checks?: Array<{ name: string; bucket: string; link?: string; required?: boolean }>
   checksError?: string
+  // Answers `pr checks` with this instead of a list.
+  checksResult?: unknown
+  // A push that lands right after the checks are read moves the head here.
+  headAfterChecks?: string
   runs?: Record<string, string>
   updateBranch?: string
   updateError?: string
@@ -260,7 +265,7 @@ if (args[0] === 'api') {
 if (args[0] === 'pr' && args[1] === 'list') {
   const fields = jsonFields()
   if (!fields) fail('pr list without --json')
-  const numbers = scenario.ready || []
+  const numbers = (scenario.ready || []).slice(0, Number(args[args.indexOf('--limit') + 1]))
   ok(numbers.map((number) => pick(pr(number), fields)))
 }
 
@@ -291,7 +296,9 @@ if (args[0] === 'pr' && args[1] === 'merge') {
 if (args[0] === 'pr' && args[1] === 'checks') {
   const item = pr(args[2])
   if (item.checksError) fail(item.checksError)
-  ok(item.checks || [])
+  if (item.headAfterChecks) item.headRefOid = item.headAfterChecks
+  if (item.checksResult !== undefined) ok(item.checksResult)
+  ok((item.checks || []).filter((entry) => !args.includes('--required') || entry.required !== false))
 }
 
 if (args[0] === 'run' && args[1] === 'rerun') {

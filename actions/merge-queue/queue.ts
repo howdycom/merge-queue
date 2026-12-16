@@ -147,6 +147,10 @@ const STALE_AFTER_MINUTES = Number(process.env.MQ_STALE_AFTER_MINUTES || '90')
 // checks are unchanged. Do not emulate this by setting stale_after_minutes
 // to 5 — that also yields slow pending E2E.
 const EVICT_ON_REQUIRED_FAIL = process.env.MQ_EVICT_ON_REQUIRED_FAIL === 'true'
+// How many ready PRs a dequeue looks at. Skipped PRs keep their place in
+// line, so with the option on, 100 red ones could hide a green one for good.
+// 1000 is the most GitHub's search, which `gh pr list --label` uses, returns.
+const READY_PR_LIMIT = EVICT_ON_REQUIRED_FAIL ? 1000 : 100
 const EVENT_PR_NUMBER = process.env.MQ_EVENT_PR_NUMBER || ''
 const EVENT_ACTION = process.env.MQ_EVENT_ACTION || ''
 const DRY_RUN = process.env.MQ_DRY_RUN === 'true'
@@ -274,14 +278,50 @@ function requiredFailMessage(names: string): string {
   return `Required check(s) failed after updating with \`${TARGET_BRANCH}\`: ${names}. This may mean the change needs adjusting for the latest \`${TARGET_BRANCH}\`, or it's an unrelated flake -- check the failing job(s) before re-adding the label.`
 }
 
-/** Required checks in bucket `fail`, or `null` when the read itself failed. */
+interface RequiredChecks {
+  failing: GhCheck[]
+  cancelled: GhCheck[]
+  pending: GhCheck[]
+}
+
+/**
+ * Required checks on a PR's current head, by bucket. Throws when they cannot
+ * be read (gh also exits 1 when none are reported yet) or come back in an
+ * unexpected shape. Each caller has its own fallback for that.
+ *
+ * gh buckets a TIMED_OUT conclusion as 'fail', not 'cancel'. A check that ran
+ * and could not finish is a failure; a cancelled job is not a verdict on the
+ * code (job timeouts and concurrency supersessions both report that way).
+ */
+function readRequiredChecks(pr: PrNumber): RequiredChecks {
+  const checks = ghJsonAsDefaultToken<GhCheck[]>(['pr', 'checks', String(pr), '--required', '--json', 'name,bucket,link'])
+  if (!Array.isArray(checks)) throw new Error('gh pr checks did not return a list')
+  const inBucket = (bucket: string) => checks.filter((c) => c.bucket === bucket)
+  return { failing: inBucket('fail'), cancelled: inBucket('cancel'), pending: inBucket('pending') }
+}
+
+/** Names of the failed required checks, or `null` when they cannot be read. */
 function requiredFailingNames(pr: PrNumber): string[] | null {
   try {
-    const checks = ghJsonAsDefaultToken<GhCheck[]>(['pr', 'checks', String(pr), '--required', '--json', 'name,bucket,link'])
-    return checks.filter((c) => c.bucket === 'fail').map((c) => c.name)
+    return readRequiredChecks(pr).failing.map((c) => c.name)
   } catch (err) {
     log(`Could not read required checks for PR #${pr}: ${errorText(err).split('\n')[0]}.`)
     return null
+  }
+}
+
+/**
+ * Whether the PR's head is still the one the queue tracks. Read after the
+ * checks: a push that lands in between means the failures may belong to the
+ * previous head. An unreadable head counts as moved, so the next tick retries.
+ */
+function headIsTracked(pr: PrNumber): boolean {
+  try {
+    const { headRefOid } = ghJson<{ headRefOid: string }>(['pr', 'view', String(pr), '--json', 'headRefOid'])
+    return headRefOid === getVar('MERGE_QUEUE_SHA')
+  } catch (err) {
+    log(`Could not read the head of PR #${pr}: ${errorText(err).split('\n')[0]}.`)
+    return false
   }
 }
 
@@ -910,8 +950,13 @@ async function updateBranchAndWatch(prNumber: PrNumber, depth = 0): Promise<'wat
  *
  * Also handles: PR closed/merged while claimed, ready label removed, real
  * conflicts, and MERGE_QUEUE_SHA drift after our own update-branch.
+ *
+ * Returns true only when it left the claim alone on the head the queue was
+ * already tracking. Anything else (released, re-synced, held for a retry, a
+ * head that moved) returns false: the PR's checks are not ready to be judged
+ * in this pass.
  */
-async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
+async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<boolean> {
   let snap: PrSnapshot
   try {
     snap = viewPr(prNumber)
@@ -921,7 +966,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
     )
     clearQueueState()
     await dequeue(depth + 1, String(prNumber))
-    return
+    return false
   }
 
   if (snap.state !== 'OPEN') {
@@ -930,7 +975,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
     clearYieldCount(prNumber)
     clearQueueState()
     await dequeue(depth + 1, String(prNumber))
-    return
+    return false
   }
 
   const labelNames = (snap.labels || []).map((l) => l.name)
@@ -940,13 +985,13 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
     clearYieldCount(prNumber)
     clearQueueState()
     await dequeue(depth + 1, String(prNumber))
-    return
+    return false
   }
 
   const inFlightBlockLabel = findBlockLabel(snap.labels, BLOCK_LABELS)
   if (inFlightBlockLabel) {
     await releaseBlocked(prNumber, inFlightBlockLabel, Boolean(snap.autoMergeRequest), depth)
-    return
+    return false
   }
 
   // Draft guard, same reasoning as the review-state guard below: dequeue
@@ -960,7 +1005,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
       `Soft-requeued by the merge queue: this PR was converted to draft while in flight, and native auto-merge cannot complete a draft PR. It keeps \`${READY_LABEL}\` and becomes eligible again when marked ready for review.`,
       depth,
     )
-    return
+    return false
   }
 
   // Review-state guard. dequeue() filters these out at claim time now, but
@@ -978,7 +1023,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
       `A reviewer has requested changes (reviewDecision=CHANGES_REQUESTED), so native auto-merge can never complete this PR. Address the review (or have it dismissed), then re-add \`${READY_LABEL}\`.`,
       depth,
     )
-    return
+    return false
   }
   if (snap.reviewDecision === 'REVIEW_REQUIRED') {
     await softRequeueToBack(
@@ -986,7 +1031,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
       `Soft-requeued by the merge queue: this PR needs an approving review it does not currently have (reviewDecision=REVIEW_REQUIRED), so native auto-merge cannot complete it. It keeps \`${READY_LABEL}\` and yields this pass so another ready PR can proceed; it now sorts behind same-rank peers it has already yielded to and becomes eligible again once approved.`,
       depth,
     )
-    return
+    return false
   }
 
   const mergeable = await resolveMergeable(prNumber, snap.mergeable)
@@ -1002,7 +1047,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
       `In-flight PR became CONFLICTING/DIRTY against \`${TARGET_BRANCH}\` (mergeable=${mergeable}, mergeStateStatus=${mergeStateStatus}). Resolve the conflict manually, then re-add \`${READY_LABEL}\`.`,
       depth,
     )
-    return
+    return false
   }
 
   // BEHIND is the common stuck-queue case under strict status checks: base
@@ -1013,7 +1058,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
     )
     setVar('MERGE_QUEUE_SHA', 'pending')
     await updateBranchAndWatch(prNumber, depth)
-    return
+    return false
   }
 
   // Keep the watched SHA aligned with the actual head (author push, or a
@@ -1032,6 +1077,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<void> {
       `In-flight PR #${prNumber} is still valid (mergeStateStatus=${mergeStateStatus}, head=${headRefOid.slice(0, 7)}). Leaving it to native auto-merge.`,
     )
   }
+  return trackedSha === headRefOid
 }
 
 // ---- commands ----
@@ -1076,7 +1122,7 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
     // set -- the astro-market ready list has been observed at 21+ PRs, and
     // a truncated page could hide an older tier-1/HOTFIX PR entirely.
     '--limit',
-    '100',
+    String(READY_PR_LIMIT),
     '--json',
     'number,title,labels,createdAt,isDraft,reviewDecision,author,autoMergeRequest',
   ])
@@ -1176,6 +1222,10 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         log(
           `Skipping PR #${next.number} "${next.title}": required check(s) failed (${failing.join(', ')}). It stays queued and becomes eligible once those required checks recover.`,
         )
+        // Still armed from an earlier claim or by hand, GitHub would merge it
+        // out of turn the moment its checks recover. The next claim re-arms
+        // it, and a failed disable is retried by the next dequeue.
+        if (next.autoMergeRequest) disableAutoMerge(next.number)
         continue
       }
     }
@@ -1294,9 +1344,9 @@ async function checkCompletion(): Promise<void> {
     setVar('MERGE_QUEUE_SHA', snap.headRefOid)
   }
 
-  let checks: GhCheck[]
+  let checks: RequiredChecks
   try {
-    checks = ghJsonAsDefaultToken<GhCheck[]>(['pr', 'checks', pr, '--required', '--json', 'name,bucket,link'])
+    checks = readRequiredChecks(pr)
   } catch (err) {
     // Transient API failure (or gh's "no checks reported" error, which
     // exits 1 even with --json). Keep the claim and stay green -- the next
@@ -1308,16 +1358,9 @@ async function checkCompletion(): Promise<void> {
     )
     return
   }
-  // 'fail' only -- cancelled is handled separately below, because it is not
-  // a verdict on the code (job timeouts and concurrency supersessions both
-  // report as cancelled) and used to wrongly evict healthy PRs here. Note
-  // gh buckets a TIMED_OUT conclusion as 'fail', not 'cancel' -- that case
-  // (the check logic itself timing out, rather than the job wrapper being
-  // cancelled) still evicts, which is the right call for a check that ran
-  // and could not finish.
-  const failing = checks.filter((c) => c.bucket === 'fail')
-  const cancelled = checks.filter((c) => c.bucket === 'cancel')
-  const stillPending = checks.filter((c) => c.bucket === 'pending')
+  // Cancelled is handled separately from failing: treating it as a failure
+  // used to wrongly evict healthy PRs here (see readRequiredChecks).
+  const { failing, cancelled, pending: stillPending } = checks
   if (failing.length === 0 && cancelled.length > 0) {
     if (stillPending.length > 0) {
       // The check set has not settled: a sibling required check is still
@@ -1427,7 +1470,7 @@ async function watchdog(): Promise<void> {
   // Always re-evaluate the in-flight PR first: a BEHIND / closed / unlabeled
   // PR should recover immediately, not wait out the stale timer just to get
   // wrongly evicted as "hung".
-  await maintainInFlight(pr)
+  const settled = await maintainInFlight(pr)
 
   // maintainInFlight may have advanced the queue (evict/closed) or re-synced
   // a BEHIND PR (which refreshes CLAIMED_AT). Re-read state before deciding
@@ -1439,12 +1482,13 @@ async function watchdog(): Promise<void> {
     return
   }
 
-  // Only a claim this pass left untouched. One it just made or re-synced has
-  // a head whose checks have not started, and a lagging read would return
-  // the previous head's failures. The next tick judges the new head.
-  if (EVICT_ON_REQUIRED_FAIL && stillPr === pr && stillClaimedAt === claimedAt) {
+  // Only judge a claim that maintainInFlight left settled. A head this pass
+  // just updated or picked up has checks that have not started, so a read
+  // could return the previous head's failures. A claim kept to retry a
+  // failed auto-merge disable has to stay until that disable works.
+  if (EVICT_ON_REQUIRED_FAIL && settled) {
     const failing = requiredFailingNames(stillPr)
-    if (failing && failing.length > 0) {
+    if (failing && failing.length > 0 && headIsTracked(stillPr)) {
       await evict(stillPr, requiredFailMessage(failing.join(', ')))
       return
     }
@@ -1484,10 +1528,9 @@ async function watchdog(): Promise<void> {
   }
 
   try {
-    const checks = ghJsonAsDefaultToken<GhCheck[]>(['pr', 'checks', stillPr, '--required', '--json', 'name,bucket,link'])
-    // 'fail' only -- cancelled gets the bounded re-run treatment below, not
-    // an eviction (job timeouts report as cancelled; see check-completion).
-    const failing = checks.filter((c) => c.bucket === 'fail')
+    // Cancelled gets the bounded re-run treatment below, not an eviction
+    // (see readRequiredChecks).
+    const { failing, cancelled, pending } = readRequiredChecks(stillPr)
     if (failing.length > 0) {
       const names = failing.map((c) => c.name).join(', ')
       await evict(
@@ -1496,8 +1539,6 @@ async function watchdog(): Promise<void> {
       )
       return
     }
-    const pending = checks.filter((c) => c.bucket === 'pending')
-    const cancelled = checks.filter((c) => c.bucket === 'cancel')
     // Only re-run once the set has settled (no pending) -- a cancel+pending
     // mix falls through to the pending soft-requeue below, same as any
     // still-running set; the next settle re-evaluates the cancellation.
