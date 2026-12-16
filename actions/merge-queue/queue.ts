@@ -567,6 +567,14 @@ function disableAndConfirmAutoMergeOff(prNumber: PrNumber): boolean {
   return isOff
 }
 
+// Retries every pending disable. True while GitHub still refuses one.
+function isHeldByPendingDisarm(): boolean {
+  const stillArmed = pendingDisarms().filter((pr) => !disableAndConfirmAutoMergeOff(pr))
+  if (stillArmed.length === 0) return false
+  log(`Auto-merge could not be turned off on ${stillArmed.map((pr) => `#${pr}`).join(', ')}. Not claiming another PR; the next pass retries.`)
+  return true
+}
+
 // Release an in-flight claim on a PR that gained a block label. Keeps
 // READY_LABEL: like draft, a block label is a deliberate, reversible hold,
 // so removing it puts the PR straight back in line. Auto-merge has to go:
@@ -622,10 +630,10 @@ async function evict(prNumber: PrNumber, reason: string, depth = 0, autoMergeOff
   log(`Evicting PR #${prNumber}: ${reason}`)
   // The queue armed auto-merge at claim time. Left on, GitHub merges the
   // evicted PR as soon as its checks pass, outside the queue and past any
-  // block label added later. Best-effort: an evicted PR loses READY_LABEL,
-  // so nothing retries a failed disable; the warning is the evidence.
-  // evictDisarmed passes autoMergeOff because it already confirmed it.
-  if (!autoMergeOff) disableAutoMerge(prNumber)
+  // block label added later. A refused disable is remembered, and dequeue
+  // claims nothing until it goes through. evictDisarmed passes autoMergeOff
+  // because it already confirmed it.
+  if (!autoMergeOff) disableAndConfirmAutoMergeOff(prNumber)
   removeLabel(prNumber, READY_LABEL)
   removeLabel(prNumber, PROCESSING_LABEL)
   clearYieldCount(prNumber)
@@ -676,18 +684,18 @@ async function evictDisarmed(prNumber: PrNumber, reason: string): Promise<boolea
  * disappeared) -- it keeps the ready label so no human has to re-queue it.
  */
 async function softRequeueToBack(prNumber: PrNumber, body: string, depth = 0): Promise<void> {
+  // Same reason as evict(): auto-merge armed at claim time would otherwise
+  // let GitHub merge this unclaimed PR out of turn. Production evidence
+  // (2026-11-10): 7 unclaimed ready PRs in one consumer repo still had
+  // auto-merge on after soft-requeues. updateBranchAndWatch re-arms it when
+  // the PR is claimed again. Before the claim is cleared, so a refused
+  // disable is already remembered when the slot opens.
+  disableAndConfirmAutoMergeOff(prNumber)
   // Clear the claim BEFORE removing the ready label so the unlabeled
   // webhook's cleanup job sees no matching MERGE_QUEUE_PR and no-ops
   // (avoids a double-dequeue race with the explicit dequeue() below).
   removeLabel(prNumber, PROCESSING_LABEL)
   clearQueueState()
-  // Same reason as evict(): auto-merge armed at claim time would otherwise
-  // let GitHub merge this unclaimed PR out of turn. Production evidence
-  // (2026-11-10): 7 unclaimed ready PRs in one consumer repo still had
-  // auto-merge on after soft-requeues. updateBranchAndWatch re-arms it when
-  // the PR is claimed again. Best-effort, like evict(): the next claim
-  // re-arms it anyway, so a failed disable only risks an out-of-turn merge.
-  disableAutoMerge(prNumber)
   removeLabel(prNumber, READY_LABEL)
   // Re-add ready so it stays in the queue. Guarded: if the re-add fails
   // after the remove succeeded, the PR would otherwise silently leave the
@@ -951,6 +959,7 @@ async function updateBranchAndWatch(prNumber: PrNumber, depth = 0): Promise<'wat
       return 'evicted'
     }
 
+    disableAndConfirmAutoMergeOff(prNumber)
     removeLabel(prNumber, PROCESSING_LABEL)
     clearQueueState()
     setVar('MERGE_QUEUE_UPDATE_FAIL_PR', String(prNumber))
@@ -1026,6 +1035,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<boolean>
     log(
       `Could not load in-flight PR #${prNumber} (${errorText(err).split('\n')[0]}). Clearing claim so the queue can advance.`,
     )
+    disableAndConfirmAutoMergeOff(prNumber)
     clearQueueState()
     await dequeue(depth + 1, String(prNumber))
     return false
@@ -1043,6 +1053,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<boolean>
   const labelNames = (snap.labels || []).map((l) => l.name)
   if (!labelNames.includes(READY_LABEL)) {
     log(`In-flight PR #${prNumber} no longer has \`${READY_LABEL}\`. Clearing claim and advancing the queue.`)
+    disableAndConfirmAutoMergeOff(prNumber)
     removeLabel(prNumber, PROCESSING_LABEL)
     clearYieldCount(prNumber)
     clearQueueState()
@@ -1172,11 +1183,7 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
   }
 
   // Every path that lets go of a PR ends here before another one is claimed.
-  const stillArmed = pendingDisarms().filter((pr) => !disableAndConfirmAutoMergeOff(pr))
-  if (stillArmed.length > 0) {
-    log(`Auto-merge could not be turned off on ${stillArmed.map((pr) => `#${pr}`).join(', ')}. Not claiming another PR; the next pass retries.`)
-    return
-  }
+  if (isHeldByPendingDisarm()) return
 
   const prs = ghJson<GhPrListItem[]>([
     'pr',
@@ -1251,7 +1258,7 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
   // that failed on an earlier pass. The list already carries
   // autoMergeRequest, so the only extra call is the disable itself.
   for (const item of withMeta) {
-    if (item.autoMergeRequest && findBlockLabel(item.labels, BLOCK_LABELS)) disableAutoMerge(item.number)
+    if (item.autoMergeRequest && findBlockLabel(item.labels, BLOCK_LABELS)) disableAndConfirmAutoMergeOff(item.number)
   }
   for (const next of withMeta) {
     const blockLabel = findBlockLabel(next.labels, BLOCK_LABELS)
@@ -1293,15 +1300,15 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         )
         // Still armed from an earlier claim or by hand, GitHub would merge it
         // out of turn the moment its checks recover. The next claim re-arms
-        // it. Nothing looks at a skipped PR again while another one is in
-        // flight, so do not claim one until this is confirmed off.
-        if (next.autoMergeRequest && !disableAndConfirmAutoMergeOff(next.number)) {
-          log(`Auto-merge on PR #${next.number} could not be turned off. Not claiming another PR; the next pass retries.`)
-          return
-        }
+        // it.
+        if (next.autoMergeRequest) disableAndConfirmAutoMergeOff(next.number)
         continue
       }
     }
+
+    // This walk may have just evicted, skipped or held a PR that GitHub would
+    // not disarm. Nothing looks at it again while another one is in flight.
+    if (isHeldByPendingDisarm()) return
 
     log(
       `Dequeuing PR #${next.number} "${next.title}" (tier ${next.tier}, created ${next.createdAt}, yields ${next.yieldCount || 0}, ready since ${next.readySince})`,
@@ -1507,6 +1514,8 @@ async function cleanup(): Promise<void> {
   }
 
   log(`Clearing in-flight state for PR #${EVENT_PR_NUMBER} (event: ${EVENT_ACTION}).`)
+  // Still open without the ready label, GitHub would merge it out of turn.
+  if (EVENT_ACTION !== 'closed') disableAndConfirmAutoMergeOff(EVENT_PR_NUMBER)
   removeLabel(EVENT_PR_NUMBER, PROCESSING_LABEL)
   clearYieldCount(EVENT_PR_NUMBER)
   clearQueueState()
@@ -1586,6 +1595,7 @@ async function watchdog(): Promise<void> {
     snap = viewPr(stillPr)
   } catch (err) {
     log(`Could not load stale PR #${stillPr}: ${errorText(err).split('\n')[0]}. Evicting claim.`)
+    disableAndConfirmAutoMergeOff(stillPr)
     clearQueueState()
     await dequeue(0, String(stillPr))
     return

@@ -951,7 +951,7 @@ test('dequeue leaves a skipped required-fail PR alone when auto-merge is already
 
 test('dequeue claims no peer until a refused disable is settled, even a new one with priority', () => {
   const refused = run('dequeue', { ...world([pr(1, { checks: FAILED }), pr(2)]), ...REFUSED }, FLAG_ON)
-  check(refused, /Auto-merge on PR #1 could not be turned off. Not claiming another PR/)
+  check(refused, /Auto-merge could not be turned off on #1. Not claiming another PR/)
   assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, '1')
   assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
 
@@ -1056,6 +1056,66 @@ for (const [path, command, checks, claim, env] of [
     assert.equal(accepted.scenario.prs[0].autoMergeRequest, null)
   })
 }
+
+const PENDING = [{ name: 'e2e-tests', bucket: 'pending', link: '' }]
+
+for (const [path, command, original, claim] of [
+  ['a soft-requeue past the stale window', 'watchdog', pr(7, { checks: PENDING }), claimed(7)],
+  ['a soft-requeue for a missing approval', 'check-completion', pr(7, { reviewDecision: 'REVIEW_REQUIRED' }), claimed(7)],
+  ['an eviction for a conflict', 'watchdog', pr(7, { mergeable: 'CONFLICTING' }), claimed(7)],
+  ['a claim whose ready label is gone', 'watchdog', pr(7, { labels: [] }), claimed(7)],
+  ['a claim whose PR cannot be read', 'watchdog', pr(7, { viewError: 'bad gateway' }), claimed(7)],
+  ['a stale claim that becomes unreadable', 'watchdog', pr(7, { checks: PENDING, viewErrorAfter: 2 }), claimed(7)],
+  ['an eviction of an unclaimed PR', 'dequeue', pr(7, { reviewDecision: 'CHANGES_REQUESTED' }), {}],
+  ['a hold on an unclaimed PR', 'dequeue', pr(7, { labels: BLOCKED }), {}],
+] as const) {
+  test(`${path} claims no peer until auto-merge is off`, () => {
+    const refused = run(command, { ...world([original, pr(8)]), ...claim, ...REFUSED })
+    check(refused, /Auto-merge could not be turned off on #7. Not claiming another PR/)
+    assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
+    assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, '7')
+
+    const accepted = run('watchdog', { ...refused.scenario, ready: [8], ...ACCEPTED })
+    check(accepted, /Now watching PR #8/)
+    assert.equal(accepted.scenario.prs[0].autoMergeRequest, null)
+    assert.equal(accepted.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, undefined)
+  })
+}
+
+test('removing the ready label from the in-flight PR turns its auto-merge off', () => {
+  const unlabeled = { MQ_EVENT_PR_NUMBER: '7', MQ_EVENT_ACTION: 'unlabeled' }
+  const inFlight = { ...world([pr(7, { labels: [] }), pr(8)], { ready: [8] }), ...claimed(7) }
+  const refused = run('cleanup', { ...inFlight, ...REFUSED }, unlabeled)
+  check(refused, /Auto-merge could not be turned off on #7. Not claiming another PR/)
+
+  const accepted = run('cleanup', inFlight, unlabeled)
+  check(accepted, /Now watching PR #8/)
+  assert.equal(accepted.scenario.prs[0].autoMergeRequest, null)
+})
+
+test('a claim released after a failed branch update blocks peers until auto-merge is off', () => {
+  const broken = pr(7, { updateBranch: 'fail', updateError: 'boom' })
+  const released = run('dequeue', { ...world([broken, pr(8)]), ...REFUSED })
+  assert.equal(released.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
+  assert.equal(released.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, '7')
+  check(run('dequeue', { ...released.scenario, ready: [8] }), /Auto-merge could not be turned off on #7. Not claiming/)
+  check(run('dequeue', { ...released.scenario, ready: [8], ...ACCEPTED }), /Now watching PR #8/)
+})
+
+test('a closed in-flight PR needs no disable', () => {
+  const closed = { MQ_EVENT_PR_NUMBER: '7', MQ_EVENT_ACTION: 'closed' }
+  const merged = { ...world([pr(7, { state: 'MERGED' }), pr(8)], { ready: [8] }), ...claimed(7) }
+  const result = run('cleanup', merged, closed)
+  check(result, /Now watching PR #8/)
+  assert.doesNotMatch(result.stdout, /disable auto-merge/)
+})
+
+test('a refused disable is remembered before a soft-requeue clears the claim', () => {
+  const { calls } = run('watchdog', { ...world([pr(7, { checks: PENDING })]), ...claimed(7), ...REFUSED })
+  const disable = calls.findIndex((call) => call.includes('--disable-auto'))
+  const release = calls.findIndex((call) => call.includes('DELETE'))
+  assert.ok(disable !== -1 && disable < release, `disable ${disable}, release ${release}`)
+})
 
 for (const [path, change] of [
   ['the PR cannot be read', { viewError: 'bad gateway' }],
