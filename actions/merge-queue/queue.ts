@@ -523,6 +523,20 @@ function disableAutoMerge(prNumber: PrNumber): boolean {
   }
 }
 
+// Like disableAutoMerge, but settles a failed call by reading the PR: gh also
+// errors when auto-merge was already off. Anything short of a confirmed "off"
+// returns false.
+function autoMergeIsOff(prNumber: PrNumber): boolean {
+  if (disableAutoMerge(prNumber)) return true
+  try {
+    const { autoMergeRequest } = ghJson<{ autoMergeRequest: unknown }>(['pr', 'view', String(prNumber), '--json', 'autoMergeRequest'])
+    return autoMergeRequest === null
+  } catch (err) {
+    log(`Could not read auto-merge on PR #${prNumber}: ${errorText(err).split('\n')[0]}.`)
+    return false
+  }
+}
+
 // Release an in-flight claim on a PR that gained a block label. Keeps
 // READY_LABEL: like draft, a block label is a deliberate, reversible hold,
 // so removing it puts the PR straight back in line. Auto-merge has to go:
@@ -574,13 +588,14 @@ async function resolveMergeable(prNumber: PrNumber, initialMergeable: string): P
   return mergeable
 }
 
-async function evict(prNumber: PrNumber, reason: string, depth = 0): Promise<void> {
+async function evict(prNumber: PrNumber, reason: string, depth = 0, autoMergeOff = false): Promise<void> {
   log(`Evicting PR #${prNumber}: ${reason}`)
   // The queue armed auto-merge at claim time. Left on, GitHub merges the
   // evicted PR as soon as its checks pass, outside the queue and past any
   // block label added later. Best-effort: an evicted PR loses READY_LABEL,
   // so nothing retries a failed disable; the warning is the evidence.
-  disableAutoMerge(prNumber)
+  // evictFailedChecks passes autoMergeOff because it already confirmed it.
+  if (!autoMergeOff) disableAutoMerge(prNumber)
   removeLabel(prNumber, READY_LABEL)
   removeLabel(prNumber, PROCESSING_LABEL)
   clearYieldCount(prNumber)
@@ -603,6 +618,21 @@ async function evict(prNumber: PrNumber, reason: string, depth = 0): Promise<voi
     // a second eviction advanced the queue for real.
     await dequeue(depth + 1, String(prNumber))
   }
+}
+
+/**
+ * Evict an in-flight PR for failed required checks, once auto-merge is
+ * confirmed off. The other evictions are for states GitHub will not merge. A
+ * failed check can turn green on the same head with a re-run, and an evicted
+ * PR with auto-merge still on would then merge outside the queue. Until the
+ * disable works the claim stays, so the next pass retries.
+ */
+async function evictFailedChecks(prNumber: PrNumber, reason: string): Promise<void> {
+  if (!autoMergeIsOff(prNumber)) {
+    log(`Required check(s) failed on PR #${prNumber}, but its auto-merge could not be turned off. Keeping the claim so the next pass retries.`)
+    return
+  }
+  await evict(prNumber, reason, 0, true)
 }
 
 /**
@@ -1224,8 +1254,12 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         )
         // Still armed from an earlier claim or by hand, GitHub would merge it
         // out of turn the moment its checks recover. The next claim re-arms
-        // it, and a failed disable is retried by the next dequeue.
-        if (next.autoMergeRequest) disableAutoMerge(next.number)
+        // it. Nothing looks at a skipped PR again while another one is in
+        // flight, so do not claim one until this is confirmed off.
+        if (next.autoMergeRequest && !autoMergeIsOff(next.number)) {
+          log(`Auto-merge on PR #${next.number} could not be turned off. Not claiming another PR; the next pass retries.`)
+          return
+        }
         continue
       }
     }
@@ -1394,7 +1428,7 @@ async function checkCompletion(): Promise<void> {
   }
 
   const names = failing.map((c) => c.name).join(', ')
-  await evict(pr, requiredFailMessage(names))
+  await evictFailedChecks(pr, requiredFailMessage(names))
 }
 
 async function cleanup(): Promise<void> {
@@ -1489,7 +1523,7 @@ async function watchdog(): Promise<void> {
   if (EVICT_ON_REQUIRED_FAIL && settled) {
     const failing = requiredFailingNames(stillPr)
     if (failing && failing.length > 0 && headIsTracked(stillPr)) {
-      await evict(stillPr, requiredFailMessage(failing.join(', ')))
+      await evictFailedChecks(stillPr, requiredFailMessage(failing.join(', ')))
       return
     }
   }
@@ -1533,7 +1567,7 @@ async function watchdog(): Promise<void> {
     const { failing, cancelled, pending } = readRequiredChecks(stillPr)
     if (failing.length > 0) {
       const names = failing.map((c) => c.name).join(', ')
-      await evict(
+      await evictFailedChecks(
         stillPr,
         `Stuck in the merge queue for over ${STALE_AFTER_MINUTES} minutes with failing required check(s): ${names}.`,
       )
