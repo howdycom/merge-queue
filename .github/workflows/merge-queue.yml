@@ -61,14 +61,6 @@ on:
           getting legitimately rebased is not false-evicted mid-CI.
         type: number
         default: 90
-      evict_on_required_fail:
-        description: >
-          When true, dequeue skips a PR whose required checks already
-          failed, and the watchdog evicts an in-flight one on the next tick
-          instead of after stale_after_minutes. Pending checks still use
-          stale_after_minutes.
-        type: boolean
-        default: false
       dry_run:
         description: 'Log intended mutations instead of making them. For shadow-mode rollout.'
         type: boolean
@@ -110,7 +102,7 @@ jobs:
       statuses: read
     steps:
       - name: Dequeue next PR
-        uses: howdycom/merge-queue/actions/merge-queue@5610370a492c7a02b830d1ae74ea2f2f3a29b6e0
+        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
         with:
           command: dequeue
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -125,7 +117,6 @@ jobs:
           tier2_title_regex: ${{ inputs.tier2_title_regex }}
           deprioritized_title_regex: ${{ inputs.deprioritized_title_regex }}
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
-          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
 
   check-completion:
@@ -144,7 +135,7 @@ jobs:
       statuses: read
     steps:
       - name: Check in-flight PR's required checks
-        uses: howdycom/merge-queue/actions/merge-queue@5610370a492c7a02b830d1ae74ea2f2f3a29b6e0
+        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
         with:
           command: check-completion
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -159,7 +150,6 @@ jobs:
           tier2_title_regex: ${{ inputs.tier2_title_regex }}
           deprioritized_title_regex: ${{ inputs.deprioritized_title_regex }}
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
-          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
 
   cleanup:
@@ -181,7 +171,7 @@ jobs:
       statuses: read
     steps:
       - name: Handle in-flight PR closed / unlabeled / synchronize
-        uses: howdycom/merge-queue/actions/merge-queue@5610370a492c7a02b830d1ae74ea2f2f3a29b6e0
+        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
         with:
           command: cleanup
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -198,7 +188,6 @@ jobs:
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
           event_pr_number: ${{ github.event.pull_request.number }}
           event_action: ${{ github.event.action }}
-          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
 
   watchdog:
@@ -213,7 +202,7 @@ jobs:
       statuses: read
     steps:
       - name: Maintain in-flight PR / soft-requeue / evict / idle dequeue
-        uses: howdycom/merge-queue/actions/merge-queue@5610370a492c7a02b830d1ae74ea2f2f3a29b6e0
+        uses: howdycom/merge-queue/actions/merge-queue@9c3e23cdb587cdc99f28bc2b3cc98559e75e4a09
         with:
           command: watchdog
           github_token: ${{ secrets.merge_queue_pat || github.token }}
@@ -229,5 +218,4 @@ jobs:
           deprioritized_title_regex: ${{ inputs.deprioritized_title_regex }}
           deprioritized_authors: ${{ inputs.deprioritized_authors }}
           stale_after_minutes: ${{ inputs.stale_after_minutes }}
-          evict_on_required_fail: ${{ inputs.evict_on_required_fail }}
           dry_run: ${{ inputs.dry_run }}
