@@ -117,6 +117,8 @@ const FLAG_ON = { MQ_EVICT_ON_REQUIRED_FAIL: 'true' }
 const FAILED = [{ name: 'e2e-tests', bucket: 'fail', link: '' }]
 const BLOCKED = [{ name: 'ready to merge' }, { name: 'dont merge' }]
 const RECENT_CLAIM_AGE_MS = 60_000
+const REFUSED = { mergeError: 'gh exploded' }
+const ACCEPTED = { mergeError: undefined }
 
 /** A claim well inside the stale window, so only an early eviction can end it. */
 function recentClaim(number: number): FakeScenario {
@@ -947,13 +949,32 @@ test('dequeue leaves a skipped required-fail PR alone when auto-merge is already
   assert.doesNotMatch(result.stdout, /disable auto-merge/)
 })
 
-test('dequeue claims nothing while a skipped PR keeps auto-merge on', () => {
-  const ready = world([pr(1, { checks: FAILED }), pr(2)])
-  const refused = run('dequeue', { ...ready, mergeError: 'gh exploded' }, FLAG_ON)
+test('dequeue claims no peer until a refused disable is settled, even a new one with priority', () => {
+  const refused = run('dequeue', { ...world([pr(1, { checks: FAILED }), pr(2)]), ...REFUSED }, FLAG_ON)
   check(refused, /Auto-merge on PR #1 could not be turned off. Not claiming another PR/)
-  assert.equal(refused.scenario.stateFile, undefined)
-  // Once GitHub accepts the disable, the same queue moves on.
-  check(run('dequeue', { ...refused.scenario, mergeError: undefined }, FLAG_ON), /Now watching PR #2/)
+  assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, '1')
+  assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
+
+  // PR 3 sorts ahead of PR 1, so the walk alone would claim it first.
+  const urgent = pr(3, { labels: [{ name: 'ready to merge' }, { name: 'bug' }] })
+  const joined = { ...refused.scenario, prs: [...refused.scenario.prs, urgent], ready: [1, 2, 3] }
+  const stillRefused = run('dequeue', joined, FLAG_ON)
+  check(stillRefused, /Auto-merge could not be turned off on #1. Not claiming another PR/)
+  assert.equal(stillRefused.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
+
+  const accepted = run('dequeue', { ...joined, ...ACCEPTED }, FLAG_ON)
+  check(accepted, /Now watching PR #3/)
+  assert.equal(accepted.scenario.prs[0].autoMergeRequest, null)
+  assert.equal(accepted.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, undefined)
+})
+
+test('dequeue drops a pending disable once that PR is no longer open', () => {
+  // GitHub keeps autoMergeRequest on a merged PR and rejects the disable.
+  const merged = world([pr(1, { state: 'MERGED' }), pr(2)], { ready: [2] })
+  const state = { stateBranch: true, stateFile: { sha: 'blob-0', json: { MERGE_QUEUE_DISARM_PENDING: '1' } } }
+  const result = run('dequeue', { ...merged, ...state, ...REFUSED })
+  check(result, /Now watching PR #2/)
+  assert.equal(result.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, undefined)
 })
 
 test('dequeue finds a green PR behind more than one page of required-fail PRs', () => {
@@ -1016,30 +1037,55 @@ test('watchdog keeps a required-fail claim when it cannot confirm the head', () 
 const CANCELLED = [{ name: 'unit', bucket: 'cancel', link: 'https://github.com/howdycom/example/actions/runs/9' }]
 const SPENT_RERUNS = { MERGE_QUEUE_RERUN_PR: '7', MERGE_QUEUE_RERUN_COUNT: '2' }
 
-for (const [path, command, checks, claim] of [
-  ['an early watchdog eviction', 'watchdog', FAILED, recentClaim(7)],
-  ['a stale watchdog eviction', 'watchdog', FAILED, claimed(7)],
-  ['a check-completion eviction', 'check-completion', FAILED, claimed(7)],
-  ['an eviction past the re-run cap', 'check-completion', CANCELLED, claimed(7, SPENT_RERUNS)],
-  ['an eviction with nothing failing', 'watchdog', [], claimed(7)],
+for (const [path, command, checks, claim, env] of [
+  ['an early watchdog eviction', 'watchdog', FAILED, recentClaim(7), FLAG_ON],
+  ['a stale watchdog eviction', 'watchdog', FAILED, claimed(7), {}],
+  ['a check-completion eviction', 'check-completion', FAILED, claimed(7), {}],
+  ['an eviction past the re-run cap', 'check-completion', CANCELLED, claimed(7, SPENT_RERUNS), {}],
+  ['an eviction with nothing failing', 'watchdog', [], claimed(7), {}],
 ] as const) {
   test(`${path} keeps the claim until auto-merge is off`, () => {
-    const refused = run(command, { ...world([pr(7, { checks: [...checks] })]), ...claim, mergeError: 'gh exploded' }, FLAG_ON)
+    const refused = run(command, { ...world([pr(7, { checks: [...checks] })]), ...claim, ...REFUSED }, env)
     check(refused, /Not evicting PR #7 yet: its auto-merge could not be turned off/)
     assert.doesNotMatch(refused.stdout, /Evicting/)
     assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_PR, '7')
     assert.deepEqual(refused.scenario.prs[0].labels, [{ name: 'ready to merge' }])
 
-    const accepted = run(command, { ...refused.scenario, mergeError: undefined }, FLAG_ON)
+    const accepted = run(command, { ...refused.scenario, ...ACCEPTED }, env)
     check(accepted, /Evicting PR #7/)
     assert.equal(accepted.scenario.prs[0].autoMergeRequest, null)
   })
 }
 
-test('watchdog evicts a required-fail claim whose auto-merge was already off', () => {
+for (const [path, change] of [
+  ['the PR cannot be read', { viewError: 'bad gateway' }],
+  ['a re-run leaves its checks pending', { checks: [{ name: 'e2e-tests', bucket: 'pending', link: '' }] }],
+] as const) {
+  test(`a claim released because ${path} blocks the next one until auto-merge is off`, () => {
+    const red = { ...world([pr(7, { checks: FAILED }), pr(8)]), ...claimed(7), ...REFUSED }
+    const { scenario } = run('watchdog', red)
+    const [original, peer] = scenario.prs
+    const released = run('watchdog', { ...scenario, prs: [{ ...original, ...change }, peer] })
+    check(released, /Auto-merge could not be turned off on #7. Not claiming another PR/)
+    assert.equal(released.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
+    assert.equal(released.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, '7')
+
+    const readable = { ...released.scenario.prs[0], viewError: undefined }
+    const accepted = run('watchdog', { ...released.scenario, prs: [readable, peer], ready: [8], ...ACCEPTED })
+    check(accepted, /Now watching PR #8/)
+    assert.equal(accepted.scenario.prs[0].autoMergeRequest, null)
+  })
+}
+
+test('watchdog evicts a required-fail claim once it reads that auto-merge was already off', () => {
   // gh errors on --disable-auto when there is nothing to disable.
   const red = world([pr(7, { checks: FAILED, autoMergeRequest: null })], { mergeError: "Can't disable auto-merge for this pull request" })
-  check(run('watchdog', { ...red, ...recentClaim(7) }, FLAG_ON), /Evicting PR #7/)
+  const result = run('watchdog', { ...red, ...recentClaim(7) }, FLAG_ON)
+  check(result, /Evicting PR #7/)
+  const disable = result.calls.findIndex((call) => call.includes('--disable-auto'))
+  const read = result.calls.findIndex((call) => call.includes('state,autoMergeRequest'))
+  const unlabel = result.calls.findIndex((call) => call.includes('DELETE'))
+  assert.ok(disable !== -1 && disable < read && read < unlabel, `disable ${disable}, read ${read}, unlabel ${unlabel}`)
 })
 
 test('watchdog keeps a required-fail claim when it cannot read auto-merge', () => {
