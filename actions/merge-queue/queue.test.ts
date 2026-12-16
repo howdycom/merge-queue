@@ -909,6 +909,47 @@ test('watchdog stays under the stale window when required-check read fails with 
   )
 })
 
+test('watchdog does not judge a claim it re-synced in the same pass', () => {
+  // The fake head keeps its old failing check, like a lagging read would.
+  const result = run(
+    'watchdog',
+    {
+      ...world([pr(7, { mergeStateStatus: 'BEHIND', checks: [{ name: 'e2e-tests', bucket: 'fail', link: '' }] })]),
+      ...claimed(7, { MERGE_QUEUE_CLAIMED_AT: new Date(Date.now() - 60000).toISOString() }),
+    },
+    { MQ_EVICT_ON_REQUIRED_FAIL: 'true' },
+  )
+  check(result, /Re-running update-branch[\s\S]*under the 90m threshold/)
+  assert.equal(result.scenario.stateFile.json.MERGE_QUEUE_PR, '7')
+})
+
+test('watchdog does not judge a claim it made in the same pass', () => {
+  const result = run(
+    'watchdog',
+    {
+      ...world([
+        pr(1, { checks: [{ name: 'e2e-tests', bucket: 'fail', link: '' }] }),
+        pr(2, { checks: [{ name: 'e2e-tests', bucket: 'pending', link: '' }] }),
+      ]),
+      ...claimed(1, { MERGE_QUEUE_CLAIMED_AT: new Date().toISOString() }),
+    },
+    { MQ_EVICT_ON_REQUIRED_FAIL: 'true' },
+  )
+  check(result, /Required check\(s\) failed[\s\S]*Now watching PR #2/)
+  assert.equal(result.scenario.stateFile.json.MERGE_QUEUE_PR, '2')
+})
+
+test('dequeue stays idle when every PR has a failed required check and the flag is on', () => {
+  const result = run(
+    'dequeue',
+    world([pr(7, { checks: [{ name: 'e2e-tests', bucket: 'fail', link: '' }] })]),
+    { MQ_EVICT_ON_REQUIRED_FAIL: 'true' },
+  )
+  check(result, /No eligible PRs/)
+  // Nothing was claimed, so no queue state was ever written.
+  assert.equal(result.scenario.stateFile, undefined)
+})
+
 test('watchdog evicts a stale claim with failing checks', () => {
   check(
     run('watchdog', {

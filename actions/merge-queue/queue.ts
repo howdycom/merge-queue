@@ -277,7 +277,7 @@ function requiredFailMessage(names: string): string {
 /** Required checks in bucket `fail`, or `null` when the read itself failed. */
 function requiredFailingNames(pr: PrNumber): string[] | null {
   try {
-    const checks = ghJsonAsDefaultToken<GhCheck[]>(['pr', 'checks', pr, '--required', '--json', 'name,bucket,link'])
+    const checks = ghJsonAsDefaultToken<GhCheck[]>(['pr', 'checks', String(pr), '--required', '--json', 'name,bucket,link'])
     return checks.filter((c) => c.bucket === 'fail').map((c) => c.name)
   } catch (err) {
     log(`Could not read required checks for PR #${pr}: ${errorText(err).split('\n')[0]}.`)
@@ -1203,7 +1203,7 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
   }
 
   log(
-    `No eligible PRs: every ready-labeled PR targeting ${TARGET_BRANCH} is a draft or blocked on review. Queue stays idle until one becomes eligible (approval, un-draft) -- the schedule tick or the next push/label event will pick it up.`,
+    `No eligible PRs: every ready-labeled PR targeting ${TARGET_BRANCH} is a draft, blocked on review, or held by a label or a failed required check. Queue stays idle until one becomes eligible (approval, un-draft, label removed, checks recovered) -- the schedule tick or the next push/label event will pick it up.`,
   )
 }
 
@@ -1439,7 +1439,10 @@ async function watchdog(): Promise<void> {
     return
   }
 
-  if (EVICT_ON_REQUIRED_FAIL) {
+  // Only a claim this pass left untouched. One it just made or re-synced has
+  // a head whose checks have not started, and a lagging read would return
+  // the previous head's failures. The next tick judges the new head.
+  if (EVICT_ON_REQUIRED_FAIL && stillPr === pr && stillClaimedAt === claimedAt) {
     const failing = requiredFailingNames(stillPr)
     if (failing && failing.length > 0) {
       await evict(stillPr, requiredFailMessage(failing.join(', ')))
