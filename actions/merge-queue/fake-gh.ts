@@ -22,7 +22,7 @@ export interface FakePr {
   // commit has no such status. A string is that status's state.
   ciTierState?: string | null
   ciTierError?: string
-  autoMergeRequest?: { enabledBy?: string | { is_bot: boolean } } | null
+  autoMergeRequest?: { enabledBy?: string | { is_bot: boolean; login?: string } } | null
   timeline?: Array<{ event: string; label?: { name: string }; created_at?: string }>
   timelineMode?: string
   // Appends one `commented` event with a body this many bytes long, so a
@@ -211,6 +211,7 @@ if (args[0] === 'api' && args.includes('-X')) {
 
 if (args[0] === 'api') {
   const path = endpoint()
+  if (args[1] === 'user' && process.env.GH_TOKEN === 'test-fallback-pat') ok('queue-owner')
   if (path === `repos/${repo()}`) ok({ default_branch: 'main' })
   if (path === `repos/${repo()}/git/ref/heads/main`) ok({ object: { sha: 'base-sha' } })
   if (path === `repos/${repo()}/git/ref/heads/merge-queue-state`) {
