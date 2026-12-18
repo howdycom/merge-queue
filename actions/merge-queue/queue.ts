@@ -74,6 +74,10 @@ interface GhLabel {
   name: string
 }
 
+interface GhAutoMergeActor {
+  is_bot?: boolean
+}
+
 interface GhPrListItem {
   number: number
   title: string
@@ -82,7 +86,7 @@ interface GhPrListItem {
   isDraft: boolean
   reviewDecision?: string
   author: { login: string }
-  autoMergeRequest?: { enabledBy?: string } | null
+  autoMergeRequest?: { enabledBy?: GhAutoMergeActor } | null
 }
 
 interface PrSnapshot {
@@ -152,6 +156,7 @@ const STALE_AFTER_MINUTES = Number(process.env.MQ_STALE_AFTER_MINUTES || '90')
 // checks are unchanged. Do not emulate this by setting stale_after_minutes
 // to 5 — that also yields slow pending E2E.
 const EVICT_ON_REQUIRED_FAIL = process.env.MQ_EVICT_ON_REQUIRED_FAIL === 'true'
+const PRESERVE_MANUAL_AUTO_MERGE = process.env.MQ_PRESERVE_MANUAL_AUTO_MERGE === 'true'
 // How many ready PRs a dequeue looks at. Skipped PRs keep their place in
 // line, so with the option on, 100 red ones could hide a green one for good.
 // 1000 is the most GitHub's search, which `gh pr list --label` uses, returns.
@@ -1298,10 +1303,12 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         log(
           `Skipping PR #${next.number} "${next.title}": required check(s) failed (${failing.join(', ')}). It stays queued and becomes eligible once those required checks recover.`,
         )
-        // Still armed from an earlier claim or by hand, GitHub would merge it
-        // out of turn the moment its checks recover. The next claim re-arms
-        // it.
-        if (next.autoMergeRequest) disableAndConfirmAutoMergeOff(next.number)
+        // A queue-managed request could merge out of turn once CI recovers.
+        // Preserve a human request only when the caller opted in.
+        const autoMerge = next.autoMergeRequest
+        if (autoMerge && !(PRESERVE_MANUAL_AUTO_MERGE && autoMerge.enabledBy?.is_bot === false)) {
+          disableAndConfirmAutoMergeOff(next.number)
+        }
         continue
       }
     }

@@ -943,6 +943,27 @@ test('dequeue turns auto-merge off on a required-fail PR it skips', () => {
   assert.equal(result.scenario.prs[0].autoMergeRequest, null)
 })
 
+test('dequeue preserves manual auto-merge on a skipped red PR only when opted in', () => {
+  const manual = { enabledBy: { is_bot: false } }
+  const bot = { enabledBy: { is_bot: true } }
+  const enabled = { ...FLAG_ON, MQ_PRESERVE_MANUAL_AUTO_MERGE: 'true' }
+  const result = run('dequeue', world([
+    pr(1, { checks: FAILED, autoMergeRequest: manual }),
+    pr(2, { checks: FAILED, autoMergeRequest: bot }),
+    pr(3, { checks: FAILED, autoMergeRequest: {} }),
+    pr(4, { labels: BLOCKED, autoMergeRequest: manual }),
+    pr(5),
+  ]), enabled)
+  check(result, /Now watching PR #5/)
+  assert.deepEqual(result.scenario.prs[0].autoMergeRequest, manual)
+  assert.equal(result.scenario.prs[1].autoMergeRequest, null)
+  assert.equal(result.scenario.prs[2].autoMergeRequest, null)
+  assert.equal(result.scenario.prs[3].autoMergeRequest, null)
+
+  const defaultResult = run('dequeue', world([pr(1, { checks: FAILED, autoMergeRequest: manual })]), FLAG_ON)
+  assert.equal(defaultResult.scenario.prs[0].autoMergeRequest, null)
+})
+
 test('dequeue leaves a skipped required-fail PR alone when auto-merge is already off', () => {
   const result = run('dequeue', world([pr(1, { checks: FAILED, autoMergeRequest: null })]), FLAG_ON)
   check(result, /Skipping PR #1/)
