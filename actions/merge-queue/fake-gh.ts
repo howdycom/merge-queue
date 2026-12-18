@@ -22,7 +22,7 @@ export interface FakePr {
   // commit has no such status. A string is that status's state.
   ciTierState?: string | null
   ciTierError?: string
-  autoMergeRequest?: { enabledBy: string } | null
+  autoMergeRequest?: { enabledBy?: string | { is_bot: boolean } } | null
   timeline?: Array<{ event: string; label?: { name: string }; created_at?: string }>
   timelineMode?: string
   // Appends one `commented` event with a body this many bytes long, so a

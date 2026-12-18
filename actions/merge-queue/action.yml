@@ -104,6 +104,13 @@ inputs:
       the 90-minute wait. Pending required checks are unchanged.
     required: false
     default: 'false'
+  preserve_manual_auto_merge:
+    description: >-
+      Preserve user-enabled native auto-merge when dequeue skips an unclaimed PR
+      with failed required checks. GitHub still enforces required checks. Explicit
+      block labels and in-flight eviction still disarm auto-merge.
+    required: false
+    default: 'false'
   event_pr_number:
     description: 'For the cleanup command: github.event.pull_request.number from the triggering event.'
     required: false
@@ -292,6 +299,7 @@ runs:
         MQ_DEPRIORITIZED_AUTHORS: ${{ inputs.deprioritized_authors }}
         MQ_STALE_AFTER_MINUTES: ${{ inputs.stale_after_minutes }}
         MQ_EVICT_ON_REQUIRED_FAIL: ${{ inputs.evict_on_required_fail }}
+        MQ_PRESERVE_MANUAL_AUTO_MERGE: ${{ inputs.preserve_manual_auto_merge }}
         MQ_EVENT_PR_NUMBER: ${{ inputs.event_pr_number }}
         MQ_EVENT_ACTION: ${{ inputs.event_action }}
         MQ_DRY_RUN: ${{ inputs.dry_run }}
