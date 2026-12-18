@@ -76,7 +76,10 @@ interface GhLabel {
 
 interface GhAutoMergeActor {
   is_bot?: boolean
+  login?: string
 }
+
+type AutoMergeRequest = { enabledBy?: GhAutoMergeActor }
 
 interface GhPrListItem {
   number: number
@@ -86,7 +89,7 @@ interface GhPrListItem {
   isDraft: boolean
   reviewDecision?: string
   author: { login: string }
-  autoMergeRequest?: { enabledBy?: GhAutoMergeActor } | null
+  autoMergeRequest?: AutoMergeRequest | null
 }
 
 interface PrSnapshot {
@@ -95,7 +98,7 @@ interface PrSnapshot {
   mergeStateStatus: string
   headRefOid: string
   labels?: GhLabel[]
-  autoMergeRequest?: { enabledBy?: string } | null
+  autoMergeRequest?: AutoMergeRequest | null
   title: string
   reviewDecision?: string
   isDraft: boolean
@@ -104,7 +107,7 @@ interface PrSnapshot {
 interface PrStatus {
   mergeStateStatus: string
   headRefOid: string
-  autoMergeRequest: { enabledBy?: string } | null
+  autoMergeRequest: AutoMergeRequest | null
 }
 
 interface GhCheck {
@@ -535,21 +538,47 @@ function disableAutoMerge(prNumber: PrNumber): boolean {
 
 interface AutoMergeState {
   state: string
-  autoMergeRequest: { enabledBy?: unknown } | null
+  autoMergeRequest: AutoMergeRequest | null
 }
 
 function readAutoMerge(prNumber: PrNumber): AutoMergeState {
   return ghJson<AutoMergeState>(['pr', 'view', String(prNumber), '--json', 'state,autoMergeRequest'])
 }
 
+let fallbackPatLogin: string | undefined
+
+function preserveManualRequest(request: AutoMergeRequest | null | undefined): boolean {
+  const actor = request?.enabledBy
+  if (!PRESERVE_MANUAL_AUTO_MERGE || actor?.is_bot !== false) return false
+  const fallbackPat = process.env.MQ_FALLBACK_PAT
+  if (!fallbackPat) return true
+  if (!actor.login) return false
+  if (fallbackPatLogin === undefined) {
+    try {
+      fallbackPatLogin = sh(['gh', 'api', 'user', '--jq', '.login'], { GH_TOKEN: fallbackPat }).toLowerCase()
+    } catch {
+      fallbackPatLogin = ''
+      log('Could not identify the fallback PAT owner. Treating auto-merge requests as queue-managed.')
+    }
+  }
+  return Boolean(fallbackPatLogin) && actor.login.toLowerCase() !== fallbackPatLogin
+}
+
+const SKIP_DISARM_PREFIX = 'skip:'
+
 function pendingDisarms(): string[] {
   return getVar('MERGE_QUEUE_DISARM_PENDING').split(',').filter(Boolean)
 }
 
-function setPendingDisarm(prNumber: PrNumber, isPending: boolean): void {
+function setPendingDisarm(prNumber: PrNumber, isPending: boolean, skip = false): void {
   const pending = pendingDisarms()
-  if (pending.includes(String(prNumber)) === isPending) return
-  const next = isPending ? [...pending, String(prNumber)] : pending.filter((item) => item !== String(prNumber))
+  const strict = String(prNumber)
+  const skipped = SKIP_DISARM_PREFIX + strict
+  const existing = pending.find((entry) => entry === strict || entry === skipped)
+  const desired = isPending ? (skip && existing !== strict ? skipped : strict) : undefined
+  if (existing === desired) return
+  const next = pending.filter((entry) => entry !== existing)
+  if (desired) next.push(desired)
   if (next.length > 0) setVar('MERGE_QUEUE_DISARM_PENDING', next.join(','))
   else deleteVar('MERGE_QUEUE_DISARM_PENDING')
 }
@@ -558,7 +587,7 @@ function setPendingDisarm(prNumber: PrNumber, isPending: boolean): void {
 // was already off or the PR is no longer open, so a failed disable is settled
 // by reading the PR. Anything short of a confirmed "off" returns false and is
 // remembered, so dequeue retries it before it claims another PR.
-function disableAndConfirmAutoMergeOff(prNumber: PrNumber): boolean {
+function disableAndConfirmAutoMergeOff(prNumber: PrNumber, skip = false): boolean {
   let isOff = disableAutoMerge(prNumber)
   if (!isOff) {
     try {
@@ -568,13 +597,24 @@ function disableAndConfirmAutoMergeOff(prNumber: PrNumber): boolean {
       log(`Could not read auto-merge on PR #${prNumber}: ${errorText(err).split('\n')[0]}.`)
     }
   }
-  setPendingDisarm(prNumber, !isOff)
+  setPendingDisarm(prNumber, !isOff, skip)
   return isOff
 }
 
 // Retries every pending disable. True while GitHub still refuses one.
 function isHeldByPendingDisarm(): boolean {
-  const stillArmed = pendingDisarms().filter((pr) => !disableAndConfirmAutoMergeOff(pr))
+  const stillArmed = pendingDisarms().flatMap((entry) => {
+    const skip = entry.startsWith(SKIP_DISARM_PREFIX)
+    const pr = skip ? entry.slice(SKIP_DISARM_PREFIX.length) : entry
+    if (skip) {
+      const snapshot = viewPr(pr)
+      if (!findBlockLabel(snapshot.labels, BLOCK_LABELS) && preserveManualRequest(snapshot.autoMergeRequest)) {
+        setPendingDisarm(pr, false)
+        return []
+      }
+    }
+    return disableAndConfirmAutoMergeOff(pr, skip) ? [] : [pr]
+  })
   if (stillArmed.length === 0) return false
   log(`Auto-merge could not be turned off on ${stillArmed.map((pr) => `#${pr}`).join(', ')}. Not claiming another PR; the next pass retries.`)
   return true
@@ -1306,8 +1346,8 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         // A queue-managed request could merge out of turn once CI recovers.
         // Preserve a human request only when the caller opted in.
         const autoMerge = next.autoMergeRequest
-        if (autoMerge && !(PRESERVE_MANUAL_AUTO_MERGE && autoMerge.enabledBy?.is_bot === false)) {
-          disableAndConfirmAutoMergeOff(next.number)
+        if (autoMerge && !preserveManualRequest(autoMerge)) {
+          disableAndConfirmAutoMergeOff(next.number, PRESERVE_MANUAL_AUTO_MERGE)
         }
         continue
       }
