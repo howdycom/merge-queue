@@ -69,6 +69,7 @@ export interface FakeScenario {
   // Token (`GH_TOKEN`) seen by the CI tier head and status reads.
   ciTierPullToken?: string
   ciTierStatusToken?: string
+  fallbackPatLookupFailures?: number
 }
 
 const STDOUT_FD = 1
@@ -212,6 +213,12 @@ if (args[0] === 'api' && args.includes('-X')) {
 if (args[0] === 'api') {
   const path = endpoint()
   if (args[1] === 'user' && process.env.GH_TOKEN === 'test-fallback-pat') ok('queue-owner')
+  if (args[1] === 'user' && process.env.GH_TOKEN === 'flaky-fallback-pat') {
+    const failures = Number(scenario.fallbackPatLookupFailures || 0)
+    scenario.fallbackPatLookupFailures = Math.max(failures - 1, 0)
+    if (failures > 0) fail('HTTP 401: Bad credentials')
+    ok('queue-owner')
+  }
   if (path === `repos/${repo()}`) ok({ default_branch: 'main' })
   if (path === `repos/${repo()}/git/ref/heads/main`) ok({ object: { sha: 'base-sha' } })
   if (path === `repos/${repo()}/git/ref/heads/merge-queue-state`) {

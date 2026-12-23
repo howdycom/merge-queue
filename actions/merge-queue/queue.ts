@@ -546,22 +546,39 @@ function readAutoMerge(prNumber: PrNumber): AutoMergeState {
 }
 
 let fallbackPatLogin: string | undefined
+let fallbackPatLookupFailed = false
 
-function preserveManualRequest(request: AutoMergeRequest | null | undefined): boolean {
-  const actor = request?.enabledBy
-  if (!PRESERVE_MANUAL_AUTO_MERGE || actor?.is_bot !== false) return false
-  const fallbackPat = process.env.MQ_FALLBACK_PAT
-  if (!fallbackPat) return true
-  if (!actor.login) return false
-  if (fallbackPatLogin === undefined) {
+const FALLBACK_PAT_LOOKUP_ATTEMPTS = 3
+
+type ManualRequestOwnership = 'manual' | 'queue' | 'unknown'
+
+function lookupFallbackPatLogin(fallbackPat: string): string | undefined {
+  for (let attempt = 1; attempt <= FALLBACK_PAT_LOOKUP_ATTEMPTS; attempt++) {
     try {
-      fallbackPatLogin = sh(['gh', 'api', 'user', '--jq', '.login'], { GH_TOKEN: fallbackPat }).toLowerCase()
+      const login = sh(['gh', 'api', 'user', '--jq', '.login'], { GH_TOKEN: fallbackPat }).toLowerCase()
+      if (login) return login
     } catch {
-      fallbackPatLogin = ''
-      log('Could not identify the fallback PAT owner. Treating auto-merge requests as queue-managed.')
+      // Retried below; an expired or unreachable PAT fails the same way each time.
     }
   }
-  return Boolean(fallbackPatLogin) && actor.login.toLowerCase() !== fallbackPatLogin
+  return undefined
+}
+
+function manualRequestOwnership(request: AutoMergeRequest | null | undefined): ManualRequestOwnership {
+  const actor = request?.enabledBy
+  if (!PRESERVE_MANUAL_AUTO_MERGE || actor?.is_bot !== false) return 'queue'
+  const fallbackPat = process.env.MQ_FALLBACK_PAT
+  if (!fallbackPat) return 'manual'
+  if (!actor.login) return 'unknown'
+  if (fallbackPatLogin === undefined && !fallbackPatLookupFailed) {
+    fallbackPatLogin = lookupFallbackPatLogin(fallbackPat)
+    fallbackPatLookupFailed = fallbackPatLogin === undefined
+    if (fallbackPatLogin === undefined) {
+      log('Could not identify the fallback PAT owner. Leaving human auto-merge requests as they are and holding the queue.')
+    }
+  }
+  if (fallbackPatLogin === undefined) return 'unknown'
+  return actor.login.toLowerCase() !== fallbackPatLogin ? 'manual' : 'queue'
 }
 
 const SKIP_DISARM_PREFIX = 'skip:'
@@ -608,9 +625,13 @@ function isHeldByPendingDisarm(): boolean {
     const pr = skip ? entry.slice(SKIP_DISARM_PREFIX.length) : entry
     if (skip) {
       const snapshot = viewPr(pr)
-      if (!findBlockLabel(snapshot.labels, BLOCK_LABELS) && preserveManualRequest(snapshot.autoMergeRequest)) {
-        setPendingDisarm(pr, false)
-        return []
+      if (!findBlockLabel(snapshot.labels, BLOCK_LABELS)) {
+        const ownership = manualRequestOwnership(snapshot.autoMergeRequest)
+        if (ownership === 'manual') {
+          setPendingDisarm(pr, false)
+          return []
+        }
+        if (ownership === 'unknown') return [pr]
       }
     }
     return disableAndConfirmAutoMergeOff(pr, skip) ? [] : [pr]
@@ -1346,8 +1367,10 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
         // A queue-managed request could merge out of turn once CI recovers.
         // Preserve a human request only when the caller opted in.
         const autoMerge = next.autoMergeRequest
-        if (autoMerge && !preserveManualRequest(autoMerge)) {
-          disableAndConfirmAutoMergeOff(next.number, PRESERVE_MANUAL_AUTO_MERGE)
+        if (autoMerge) {
+          const ownership = manualRequestOwnership(autoMerge)
+          if (ownership === 'unknown') setPendingDisarm(next.number, true, true)
+          else if (ownership === 'queue') disableAndConfirmAutoMergeOff(next.number, PRESERVE_MANUAL_AUTO_MERGE)
         }
         continue
       }
