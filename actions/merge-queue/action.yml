@@ -111,6 +111,12 @@ inputs:
       block labels and in-flight eviction still disarm auto-merge.
     required: false
     default: 'false'
+  fallback_pat:
+    description: >-
+      Optional queue fallback PAT. When preserving manual auto-merge, look up
+      the PAT owner so requests attributed to that account stay queue-managed.
+    required: false
+    default: ''
   event_pr_number:
     description: 'For the cleanup command: github.event.pull_request.number from the triggering event.'
     required: false
@@ -300,6 +306,7 @@ runs:
         MQ_STALE_AFTER_MINUTES: ${{ inputs.stale_after_minutes }}
         MQ_EVICT_ON_REQUIRED_FAIL: ${{ inputs.evict_on_required_fail }}
         MQ_PRESERVE_MANUAL_AUTO_MERGE: ${{ inputs.preserve_manual_auto_merge }}
+        MQ_FALLBACK_PAT: ${{ inputs.fallback_pat }}
         MQ_EVENT_PR_NUMBER: ${{ inputs.event_pr_number }}
         MQ_EVENT_ACTION: ${{ inputs.event_action }}
         MQ_DRY_RUN: ${{ inputs.dry_run }}

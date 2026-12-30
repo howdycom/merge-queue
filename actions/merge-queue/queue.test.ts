@@ -1018,6 +1018,84 @@ test('dequeue preserves manual auto-merge on a skipped red PR only when opted in
   assert.equal(defaultResult.scenario.prs[0].autoMergeRequest, null)
 })
 
+test('dequeue disarms a fallback PAT request even though GitHub reports a human', () => {
+  const pat = { enabledBy: { is_bot: false, login: 'Queue-Owner' } }
+  const human = { enabledBy: { is_bot: false, login: 'human' } }
+  const missingLogin = { enabledBy: { is_bot: false } }
+  const env = { ...FLAG_ON, MQ_PRESERVE_MANUAL_AUTO_MERGE: 'true', MQ_FALLBACK_PAT: 'test-fallback-pat' }
+  const result = run('dequeue', world([
+    pr(1, { checks: FAILED, autoMergeRequest: pat }),
+    pr(2, { checks: FAILED, autoMergeRequest: human }),
+    pr(3, { checks: FAILED, autoMergeRequest: missingLogin }),
+  ]), env)
+  assert.deepEqual(result.scenario.prs.map((item: FakePr) => item.autoMergeRequest), [null, human, missingLogin])
+  assert.equal(result.calls.filter((call) => call[0] === 'api' && call[1] === 'user').length, 1)
+  assert.equal(result.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, 'skip:3')
+})
+
+test('dequeue retries a failed fallback PAT owner lookup before deciding ownership', () => {
+  const pat = { enabledBy: { is_bot: false, login: 'queue-owner' } }
+  const human = { enabledBy: { is_bot: false, login: 'human' } }
+  const env = { ...FLAG_ON, MQ_PRESERVE_MANUAL_AUTO_MERGE: 'true', MQ_FALLBACK_PAT: 'flaky-fallback-pat' }
+  const result = run('dequeue', { ...world([
+    pr(1, { checks: FAILED, autoMergeRequest: human }),
+    pr(2, { checks: FAILED, autoMergeRequest: pat }),
+  ]), fallbackPatLookupFailures: 2 }, env)
+  assert.deepEqual(result.scenario.prs.map((item: FakePr) => item.autoMergeRequest), [human, null])
+  assert.equal(result.calls.filter((call) => call[0] === 'api' && call[1] === 'user').length, 3)
+  assert.equal(result.scenario.stateFile?.json.MERGE_QUEUE_DISARM_PENDING, undefined)
+})
+
+test('an unidentified fallback PAT owner keeps a human request and holds the queue', () => {
+  const human = { enabledBy: { is_bot: false, login: 'human' } }
+  const env = {
+    ...FLAG_ON,
+    MQ_PRESERVE_MANUAL_AUTO_MERGE: 'true',
+    MQ_FALLBACK_PAT: 'invalid-pat',
+  }
+  const unresolved = run('dequeue', world([
+    pr(1, { checks: FAILED, autoMergeRequest: human }),
+    pr(2),
+  ]), env)
+  check(unresolved, /Could not identify the fallback PAT owner/)
+  assert.deepEqual(unresolved.scenario.prs[0].autoMergeRequest, human)
+  assert.equal(unresolved.calls.filter((call) => call[0] === 'api' && call[1] === 'user').length, 3)
+  assert.equal(unresolved.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, 'skip:1')
+  assert.equal(unresolved.scenario.stateFile.json.MERGE_QUEUE_PR, undefined)
+
+  const blocked = run('dequeue', world([
+    pr(1, { checks: FAILED, labels: BLOCKED, autoMergeRequest: human }),
+  ]), env)
+  assert.equal(blocked.scenario.prs[0].autoMergeRequest, null)
+
+  const recovered = run('dequeue', unresolved.scenario, { ...env, MQ_FALLBACK_PAT: 'test-fallback-pat' })
+  check(recovered, /Now watching PR #2/)
+  assert.deepEqual(recovered.scenario.prs[0].autoMergeRequest, human)
+  assert.equal(recovered.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, undefined)
+})
+
+test('a failed-check disarm retry preserves a replacement manual request', () => {
+  const env = { ...FLAG_ON, MQ_PRESERVE_MANUAL_AUTO_MERGE: 'true' }
+  const refused = run('dequeue', { ...world([pr(1, { checks: FAILED }), pr(2)]), ...REFUSED }, env)
+  assert.equal(refused.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, 'skip:1')
+
+  const manual = { enabledBy: { is_bot: false, login: 'human' } }
+  const retry = { ...refused.scenario, ...ACCEPTED, prs: [
+    { ...refused.scenario.prs[0], autoMergeRequest: manual },
+    refused.scenario.prs[1],
+  ] }
+  const replaced = run('dequeue', retry, env)
+  check(replaced, /Now watching PR #2/)
+  assert.deepEqual(replaced.scenario.prs[0].autoMergeRequest, manual)
+  assert.equal(replaced.scenario.stateFile.json.MERGE_QUEUE_DISARM_PENDING, undefined)
+
+  const blocked = run('dequeue', { ...retry, prs: [
+    { ...retry.prs[0], labels: BLOCKED },
+    retry.prs[1],
+  ] }, env)
+  assert.equal(blocked.scenario.prs[0].autoMergeRequest, null)
+})
+
 test('dequeue leaves a skipped required-fail PR alone when auto-merge is already off', () => {
   const result = run('dequeue', world([pr(1, { checks: FAILED, autoMergeRequest: null })]), FLAG_ON)
   check(result, /Skipping PR #1/)
