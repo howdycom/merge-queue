@@ -149,6 +149,8 @@ Queue state is a JSON file on branch `merge-queue-state`. `GITHUB_TOKEN` can wri
 
 Verify **Contents** is actually granted *write* (not just read) before going live with `dry_run: false` — shadow mode never calls `update-branch` for real, so a missing or read-only Contents permission won't surface until the first live dequeue, and it fails in a way `dequeue()` used to misdiagnose as a merge conflict (see the code comment in `queue.ts` for the incident this came from).
 
+If your PRs edit files under `.github/workflows`, the token passed as `github_token` / `merge_queue_pat` also needs permission to edit workflows: **Workflows** write on a GitHub App or fine-grained PAT, or the `workflow` scope on a classic PAT. Without it GitHub refuses `update-branch` with a 403 when a PR and the target branch changed the same workflow file, and the queue evicts that PR with GitHub's error in the comment. The job's default `GITHUB_TOKEN` cannot be given this permission.
+
 Required-check reads, the opted-in CI tier status read, and cancelled-check re-runs use the job's default `GITHUB_TOKEN` (`MQ_GITHUB_TOKEN`) because a fine-grained PAT cannot read other Apps' check runs via GraphQL, and an app token passed as `github_token` may not have Commit statuses. The caller `permissions:` block caps what the called jobs can be granted: they need `checks: read`, `statuses: read`, `actions: write`, `pull-requests: write`, `issues: write`, and `contents: write`. With only `actions: read` the re-run degrades to a logged warning (the failed attempt still counts toward the cap, and the claim clock is deliberately not refreshed when nothing restarted, so recovery stays bounded by `stale_after_minutes` windows until the cap evicts).
 
 ## Versioning

@@ -205,6 +205,10 @@ const MAX_CHECK_RERUN_ATTEMPTS = 2
 // Regex matching the two phrasings GitHub returns when update-branch is a
 // no-op because the head is already current with the base.
 const ALREADY_UP_TO_DATE_RE = /up.to.date|not.*behind|no new commits on the base branch/i
+// GitHub's 403 when update-branch would write a workflow file version that
+// neither branch has yet, and the token may not edit workflows. "GitHub App"
+// and "Personal Access Token" are the two subjects seen in production.
+const WORKFLOW_PERMISSION_RE = /refusing to allow .* to create or update workflow/i
 // Ceiling on one `gh` call's buffered stdout/stderr. execFileSync defaults to
 // 1 MiB and kills the child with ENOBUFS past it. Production evidence
 // (2026-11-09): a long, comment-heavy PR's first timeline page
@@ -856,6 +860,21 @@ function getReadySince(prNumber: number, fallback: string): string | undefined {
 // ---- shared claim / update-branch path ----
 
 /**
+ * Eviction text for an update-branch call that kept failing without a merge
+ * conflict. It carries GitHub's own error: production evidence (2026-12-28,
+ * 2026-12-29) is one PR evicted 29 times in two days for a missing token
+ * permission, while the comment blamed the PR and the 403 was only in the
+ * run logs.
+ */
+function updateFailureReason(message: string, attempts: number, mergeable: string): string {
+  const summary = `Could not update with \`${TARGET_BRANCH}\` after ${attempts} attempts, and GitHub does not report this as a merge conflict (mergeable=${mergeable}).`
+  const nextStep = WORKFLOW_PERMISSION_RE.test(message)
+    ? `This PR and \`${TARGET_BRANCH}\` changed the same workflow file, and the merge queue token cannot edit workflows. Merge \`${TARGET_BRANCH}\` into this branch yourself, push, then re-add \`${READY_LABEL}\`. To stop this for every PR, give the queue token write access to workflows.`
+    : `Fix the cause, then re-add \`${READY_LABEL}\`.`
+  return `${summary} ${nextStep}\n\nGitHub error:\n\n\`\`\`text\n${message.split('\n')[0]}\n\`\`\``
+}
+
+/**
  * Call update-branch on an already-claimed PR, settle the head SHA, and
  * write MERGE_QUEUE_SHA. Returns:
  *   'watching'  - successfully tracking a head SHA (including already-up-to-date)
@@ -952,7 +971,7 @@ async function updateBranchAndWatch(prNumber: PrNumber, depth = 0): Promise<'wat
       deleteVar('MERGE_QUEUE_UPDATE_FAIL_COUNT')
       await evict(
         prNumber,
-        `Could not update with \`${TARGET_BRANCH}\` after ${attempts} attempts, and GitHub does not report this as a merge conflict (mergeable=${mergeable}). This looks like a PR-specific or persistent problem rather than a one-off transient failure -- check the workflow run logs, fix the underlying issue, then re-add \`${READY_LABEL}\`.`,
+        updateFailureReason(message, attempts, mergeable),
         depth,
       )
       // Eviction (and the chained next dequeue) already ran -- do not fail

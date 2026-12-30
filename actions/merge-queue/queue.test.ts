@@ -288,19 +288,43 @@ test('dequeue evicts a real update-branch conflict', () => {
   )
 })
 
-test('dequeue evicts after repeated non-conflict update failures', () => {
-  check(
-    run('dequeue', {
-      ...world([pr(7, { updateBranch: 'fail', mergeable: 'MERGEABLE' })]),
-      stateBranch: true,
-      stateFile: {
-        sha: 'blob-0',
-        json: { MERGE_QUEUE_UPDATE_FAIL_PR: '7', MERGE_QUEUE_UPDATE_FAIL_COUNT: '2' },
-      },
-    }),
-    /evicted/,
-  )
+function queueComment(result: RunResult): string {
+  const call = result.calls.find(([group, command]) => group === 'pr' && command === 'comment')
+  assert.ok(call, 'the queue left no comment')
+  return call[call.indexOf('--body') + 1]
+}
+
+function evictAfterRepeatedUpdateFailures(updateError?: string) {
+  return run('dequeue', {
+    ...world([pr(7, { updateBranch: 'fail', updateError, mergeable: 'MERGEABLE' })]),
+    stateBranch: true,
+    stateFile: {
+      sha: 'blob-0',
+      json: { MERGE_QUEUE_UPDATE_FAIL_PR: '7', MERGE_QUEUE_UPDATE_FAIL_COUNT: '2' },
+    },
+  })
+}
+
+test('dequeue evicts after repeated non-conflict update failures and quotes the GitHub error', () => {
+  const result = evictAfterRepeatedUpdateFailures('gh: Server Error (HTTP 502)')
+  check(result, /evicted/)
+  const body = queueComment(result)
+  assert.match(body, /after 3 attempts/)
+  assert.match(body, /GitHub error:\n\n```text\ngh: Server Error \(HTTP 502\)\n```/)
+  assert.doesNotMatch(body, /cannot edit workflows/)
 })
+
+for (const subject of ['a GitHub App', 'a Personal Access Token']) {
+  test(`dequeue names the missing workflow permission when GitHub refuses ${subject}`, () => {
+    const error = `gh: refusing to allow ${subject} to create or update workflow \`.github/workflows/ci.yml\` without \`workflows\` permission (HTTP 403)`
+    const result = evictAfterRepeatedUpdateFailures(error)
+    check(result, /evicted/)
+    const body = queueComment(result)
+    assert.match(body, /changed the same workflow file, and the merge queue token cannot edit workflows/)
+    assert.match(body, /Merge `develop` into this branch yourself, push, then re-add `ready to merge`/)
+    assert.ok(body.includes(error))
+  })
+}
 
 test('dequeue skips a draft and claims the next approved PR', () => {
   check(
