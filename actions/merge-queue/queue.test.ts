@@ -55,6 +55,8 @@ function run(command: string, scenario: FakeScenario, env: Record<string, string
     ...process.env,
     PATH: `${dir}:/usr/bin:/bin`,
     GITHUB_REPOSITORY: 'howdycom/example',
+    GITHUB_SERVER_URL: 'https://github.com',
+    GITHUB_RUN_ID: '42',
     GH_TOKEN: 'test-token',
     MQ_GITHUB_TOKEN: 'gha-token',
     MQ_TARGET_BRANCH: 'develop',
@@ -288,19 +290,71 @@ test('dequeue evicts a real update-branch conflict', () => {
   )
 })
 
-test('dequeue evicts after repeated non-conflict update failures', () => {
-  check(
-    run('dequeue', {
-      ...world([pr(7, { updateBranch: 'fail', mergeable: 'MERGEABLE' })]),
-      stateBranch: true,
-      stateFile: {
-        sha: 'blob-0',
-        json: { MERGE_QUEUE_UPDATE_FAIL_PR: '7', MERGE_QUEUE_UPDATE_FAIL_COUNT: '2' },
-      },
-    }),
-    /evicted/,
+function queueComment(result: RunResult): string {
+  const call = result.calls.find(([group, command]) => group === 'pr' && command === 'comment')
+  assert.ok(call, 'the queue left no comment')
+  return call[call.indexOf('--body') + 1]
+}
+
+function evictAfterRepeatedUpdateFailures(updateError?: string) {
+  return run('dequeue', {
+    ...world([pr(7, { updateBranch: 'fail', updateError, mergeable: 'MERGEABLE' })]),
+    stateBranch: true,
+    stateFile: {
+      sha: 'blob-0',
+      json: { MERGE_QUEUE_UPDATE_FAIL_PR: '7', MERGE_QUEUE_UPDATE_FAIL_COUNT: '2' },
+    },
+  })
+}
+
+test('dequeue evicts after repeated non-conflict update failures and quotes the GitHub error', () => {
+  const result = evictAfterRepeatedUpdateFailures('gh: Server Error (HTTP 502)')
+  check(result, /evicted/)
+  const body = queueComment(result)
+  assert.match(body, /after 3 attempts/)
+  assert.ok(
+    body.includes(
+      'GitHub error ([run log](https://github.com/howdycom/example/actions/runs/42)):\n\n```text\ngh: Server Error (HTTP 502)\n```',
+    ),
   )
+  assert.doesNotMatch(body, /write a workflow file/)
 })
+
+for (const subject of ['a GitHub App', 'a Personal Access Token']) {
+  test(`dequeue names the missing workflow permission when GitHub refuses ${subject}`, () => {
+    const error = `gh: refusing to allow ${subject} to create or update workflow \`.github/workflows/ci.yml\` without \`workflows\` permission (HTTP 403)`
+    const result = evictAfterRepeatedUpdateFailures(error)
+    check(result, /evicted/)
+    const body = queueComment(result)
+    assert.match(body, /GitHub refused to let the merge queue token write a workflow file to this PR's branch/)
+    assert.doesNotMatch(body, /changed the same workflow file/)
+    assert.match(body, /Merge `develop` into this branch yourself, push, then re-add `ready to merge`/)
+    assert.ok(body.includes(error))
+  })
+}
+
+const DEBUG_TRACE = ['* Request at 2026-12-30 10:04:59', '> PUT /repos/howdycom/example/pulls/7/update-branch HTTP/1.1']
+
+for (const { name, updateError, quoted } of [
+  {
+    name: 'the HTTP error after a debug trace',
+    updateError: [...DEBUG_TRACE, '< HTTP/2.0 403 Forbidden', '{', '}', 'gh: Forbidden (HTTP 403)'].join('\n'),
+    quoted: 'gh: Forbidden (HTTP 403)',
+  },
+  {
+    name: 'a connection error after a debug trace',
+    updateError: [...DEBUG_TRACE, 'error connecting to api.github.com'].join('\n'),
+    quoted: 'error connecting to api.github.com',
+  },
+  { name: 'the first line when there is only a debug trace', updateError: DEBUG_TRACE.join('\n'), quoted: DEBUG_TRACE[0] },
+]) {
+  test(`dequeue quotes ${name}`, () => {
+    const result = evictAfterRepeatedUpdateFailures(updateError)
+    check(result, /evicted/)
+    assert.ok(queueComment(result).includes(`\`\`\`text\n${quoted}\n\`\`\``))
+    assert.ok(result.stdout.includes(`Raw error: ${quoted}`))
+  })
+}
 
 test('dequeue skips a draft and claims the next approved PR', () => {
   check(
