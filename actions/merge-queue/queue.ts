@@ -209,6 +209,11 @@ const ALREADY_UP_TO_DATE_RE = /up.to.date|not.*behind|no new commits on the base
 // neither branch has yet, and the token may not edit workflows. "GitHub App"
 // and "Personal Access Token" are the two subjects seen in production.
 const WORKFLOW_PERMISSION_RE = /refusing to allow .* to create or update workflow/i
+// `gh api` reports an HTTP error as one `gh: <message> (HTTP <status>)` line.
+const GH_ERROR_LINE_RE = /^gh: .+/m
+// With GH_DEBUG=api, stderr opens with the request trace, whose lines start
+// with `*`, `>` or `<`. Blank lines say nothing either.
+const GH_NOISE_LINE_RE = /^([*<>]|\s*$)/
 // Ceiling on one `gh` call's buffered stdout/stderr. execFileSync defaults to
 // 1 MiB and kills the child with ENOBUFS past it. Production evidence
 // (2026-11-09): a long, comment-heavy PR's first timeline page
@@ -859,19 +864,28 @@ function getReadySince(prNumber: number, fallback: string): string | undefined {
 
 // ---- shared claim / update-branch path ----
 
+/** The line of `gh` stderr that says what failed, skipping any debug trace. */
+function ghErrorLine(message: string): string {
+  const lines = message.split('\n')
+  return message.match(GH_ERROR_LINE_RE)?.[0] ?? lines.find((line) => !GH_NOISE_LINE_RE.test(line)) ?? lines[0]
+}
+
 /**
  * Eviction text for an update-branch call that kept failing without a merge
  * conflict. It carries GitHub's own error: production evidence (2026-12-28,
  * 2026-12-29) is one PR evicted 29 times in two days for a missing token
  * permission, while the comment blamed the PR and the 403 was only in the
- * run logs.
+ * run logs. The workflow text does not claim a cause: GitHub also refuses a
+ * PR from a fork when the app has the permission on the base repo only
+ * (https://github.com/orgs/community/discussions/108402).
  */
 function updateFailureReason(message: string, attempts: number, mergeable: string): string {
   const summary = `Could not update with \`${TARGET_BRANCH}\` after ${attempts} attempts, and GitHub does not report this as a merge conflict (mergeable=${mergeable}).`
   const nextStep = WORKFLOW_PERMISSION_RE.test(message)
-    ? `This PR and \`${TARGET_BRANCH}\` changed the same workflow file, and the merge queue token cannot edit workflows. Merge \`${TARGET_BRANCH}\` into this branch yourself, push, then re-add \`${READY_LABEL}\`. To stop this for every PR, give the queue token write access to workflows.`
+    ? `GitHub refused to let the merge queue token write a workflow file to this PR's branch. Merge \`${TARGET_BRANCH}\` into this branch yourself, push, then re-add \`${READY_LABEL}\`. To avoid this, the token needs write access to workflows in the repository that holds the PR's branch, which is the fork when the PR comes from one.`
     : `Fix the cause, then re-add \`${READY_LABEL}\`.`
-  return `${summary} ${nextStep}\n\nGitHub error:\n\n\`\`\`text\n${message.split('\n')[0]}\n\`\`\``
+  const runUrl = `${process.env.GITHUB_SERVER_URL}/${REPO}/actions/runs/${process.env.GITHUB_RUN_ID}`
+  return `${summary} ${nextStep}\n\nGitHub error ([run log](${runUrl})):\n\n\`\`\`text\n${ghErrorLine(message)}\n\`\`\``
 }
 
 /**
@@ -978,7 +992,7 @@ async function updateBranchAndWatch(prNumber: PrNumber, depth = 0): Promise<'wat
       // the Actions run. A red X here previously made successful queue
       // advances look like broken automation.
       log(
-        `update-branch failed for PR #${prNumber} ${attempts} times in a row (not a merge conflict) -- evicted. Raw error: ${message.split('\n')[0]}`,
+        `update-branch failed for PR #${prNumber} ${attempts} times in a row (not a merge conflict) -- evicted. Raw error: ${ghErrorLine(message)}`,
       )
       return 'evicted'
     }
@@ -992,7 +1006,7 @@ async function updateBranchAndWatch(prNumber: PrNumber, depth = 0): Promise<'wat
     // Actions run is green -- the retry bookkeeping is the real signal, and
     // a red run here previously drowned out real failures in the Actions tab.
     log(
-      `update-branch failed for PR #${prNumber} but GitHub reports mergeable=${mergeable} (not CONFLICTING) -- this is not a merge conflict. Attempt ${attempts}/${MAX_UPDATE_BRANCH_RETRIES} before eviction. Raw error: ${message.split('\n')[0]}`,
+      `update-branch failed for PR #${prNumber} but GitHub reports mergeable=${mergeable} (not CONFLICTING) -- this is not a merge conflict. Attempt ${attempts}/${MAX_UPDATE_BRANCH_RETRIES} before eviction. Raw error: ${ghErrorLine(message)}`,
     )
     return 'released'
   }
